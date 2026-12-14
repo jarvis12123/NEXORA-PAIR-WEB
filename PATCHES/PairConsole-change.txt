@@ -1,0 +1,23 @@
+PairConsole.tsx UI patch instructions
+
+1. Update the Status type to include:
+   supabase_status?: string | null;
+   supabase_ping_ms?: number | null;
+   worker_ping_ms?: number | null;
+   worker_healthy?: boolean;
+   worker_instance_id?: string | null;
+   worker_mode?: string | null;
+   worker_heartbeat_at?: string | null;
+
+2. Remove the old `ping_ms?: number | null` field or leave it unused.
+
+3. In the LIVE MONITOR metrics, replace the current SUPABASE and WORKER PING values:
+   - SUPABASE: `{data?.supabase_status === "connected" ? "Connected" : data?.supabase_status || "—"}`
+   - WORKER PING: `{data?.worker_ping_ms != null ? `${data.worker_ping_ms} ms` : "—"}`
+
+4. Add a separate SUPABASE PING metric:
+   `{data?.supabase_ping_ms != null ? `${data.supabase_ping_ms} ms` : "—"}`
+
+5. Do not label Supabase query latency as Worker Ping. The `/health` endpoint must be public but must not expose secrets, phone numbers, auth data, QR payloads, or account JIDs.
+
+6. PairConsole currently disables pairing while connected and sends the raw phone number to the website API. That is acceptable: the website API encrypts it before writing to Supabase and does not forward it to Railway. Keep the separate QR Code and Pair Code tabs.
