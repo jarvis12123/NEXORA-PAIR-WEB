@@ -1,3 +1,4 @@
+
 import { NextResponse } from "next/server";
 import { env } from "@/lib/env";
 
@@ -9,7 +10,7 @@ export async function POST() {
     const workerUrl = env("WORKER_API_URL").replace(/\/+$/, "");
 
     const response = await fetch(
-      `${workerUrl}/v1/pairing/disconnect`,
+      `${workerUrl}/pairing/disconnect`,
       {
         method: "POST",
         headers: {
@@ -34,11 +35,22 @@ export async function POST() {
           ? result.error
           : `Worker returned HTTP ${response.status}.`;
 
+      console.error(
+        "Railway disconnect error:",
+        response.status,
+        message
+      );
+
       return NextResponse.json(
-        { ok: false, error: message },
+        {
+          ok: false,
+          error: message,
+        },
         {
           status: 502,
-          headers: { "Cache-Control": "no-store" },
+          headers: {
+            "Cache-Control": "no-store",
+          },
         }
       );
     }
@@ -47,10 +59,14 @@ export async function POST() {
       {
         ok: true,
         preserved: true,
-        message: "Disconnect request accepted. Saved authentication must be preserved by the Worker.",
+        message:
+          "Disconnect request accepted. Saved authentication is preserved.",
       },
       {
-        headers: { "Cache-Control": "no-store" },
+        status: 200,
+        headers: {
+          "Cache-Control": "no-store",
+        },
       }
     );
   } catch (error) {
@@ -63,7 +79,9 @@ export async function POST() {
       },
       {
         status: 502,
-        headers: { "Cache-Control": "no-store" },
+        headers: {
+          "Cache-Control": "no-store",
+        },
       }
     );
   }
