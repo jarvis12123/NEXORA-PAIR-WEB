@@ -1,66 +1,178 @@
-# Railway persistent worker setup
+# NEXORA Railway Worker Setup
 
-This patch adds the persistent HTTP API to the existing `masterhub206-wq/jarvis-worker` codebase.
+This document describes the fresh Railway Worker deployment
+for NEXORA PAIR WEB.
 
-## 1. Apply source changes
+## 1. Repository
 
-- Add `src/server.ts`.
-- Apply `PATCHES/connection.ts.change.md` to remove the old generic connection message.
-- Merge `package.json.patch.json` into the existing `package.json` (keep all existing dependencies and scripts).
-- Keep the existing `SESSION_ID` value `jarvis-primary` unless you intentionally migrate the encrypted auth records.
+Use the new repository only:
 
-## 2. Apply Supabase migration
+    jarvis12123/NEXORA-RAILWAY-WORKER
 
-Run `supabase/migrations/20261214_pairing_notifications.sql` in the SQL Editor of `dxuadwvmidvjsofoetqq`.
+Default branch:
 
-The existing four pairing/session tables are reused. The extra table is only for deduplicating the confirmation message.
+    main
 
-## 3. Railway variables
+Do not reuse source code, sessions, credentials, encryption
+keys or configuration from previous Worker repositories.
 
-Set these on the Railway worker service:
+The Worker must be implemented as a fresh codebase.
 
-- `SUPABASE_URL`
-- `SUPABASE_SERVICE_ROLE_KEY`
-- `SESSION_SECRET` — must be exactly the same 32-byte key used by Vercel.
-- `SESSION_ID=jarvis-primary`
-- `WORKER_API_TOKEN` — a long random shared secret; same value in Vercel.
-- `PORT` is supplied by Railway; do not hardcode it.
+## 2. Railway service
 
-Set the same `WORKER_API_URL` and `WORKER_API_TOKEN` on Vercel. Never paste secrets into chat or commit them.
+Create a new Railway service from:
 
-## 4. Railway deployment settings
+    NEXORA-RAILWAY-WORKER
 
-- Source repository: `masterhub206-wq/jarvis-worker`, branch `main`.
-- Build command: `npm run build`.
-- Start command: `npm start`.
-- Keep exactly one replica because one Baileys session must have one active socket owner.
-- Health check path: `/health`.
-- Add a persistent Railway volume only if the worker needs local temporary files; WhatsApp auth is stored encrypted in Supabase.
+Recommended commands will be defined by the new Worker's
+package.json.
 
-## 5. Pairing behavior
+Use the Railway-provided PORT environment variable.
+Do not hardcode a public port.
 
-- `POST /v1/pairing/start` accepts the pending `pairingId` and `method`.
-- QR mode publishes QR data to `jarvis_pairing_state`.
-- Pair Code mode decrypts the phone number from the existing encrypted fields and publishes the code.
-- The worker stores one stable session ID in `jarvis_session_state` and reuses it across restarts.
-- Disconnect stops the socket and flushes auth writes but does not clear encrypted auth.
-- Successful linking saves the account JID and session status before attempting the single confirmation message.
-- Confirmation only goes to the verified individual JID of the account that just linked. It does not send to contacts, groups, broadcasts, or `@lid`.
-- The confirmation uses an at-most-once database claim. If a send fails after the claim, it is not automatically retried; this avoids duplicate messages in crash/restart edge cases.
+Configure:
 
-## 6. Important existing-code review
+- Health check path: /health
+- One active replica
+- Persistent service deployment
 
-The existing `src/worker/pair.ts` and GitHub Actions pairing workflow are the old ephemeral pairing path. Do not run the old GitHub Actions pairing workflow alongside this persistent Railway worker. Disable the old pairing workflow after the Railway worker is deployed and verified, otherwise two processes may compete for the same Baileys session.
+The Worker stores WhatsApp authentication in Supabase.
+A local Railway volume is not a replacement for the
+encrypted Supabase auth store.
 
-## 7. Verification checklist
+## 3. Railway environment variables
 
-After merging and deploying:
-1. `npm run typecheck`
-2. `npm run build`
-3. `GET /health` returns `{ "ok": true }`.
-4. Website QR mode: QR appears, scan with your own WhatsApp device.
-5. Website Pair Code mode: use only your own WhatsApp number.
-6. Verify `jarvis_session_state.session_id` remains the same after a Railway restart.
-7. Verify the confirmation message has correct number, Supabase status, measured ping, and verified JID.
-8. Verify exactly one row with `status='sent'` exists in `jarvis_pairing_notifications` for that pairing ID.
-9. Verify no incoming message bodies are persisted.
+Configure these in Railway service variables:
+
+- SUPABASE_URL
+- SUPABASE_SERVICE_ROLE_KEY
+- SESSION_SECRET
+- WORKER_API_TOKEN
+
+The SESSION_SECRET must match the Vercel value exactly.
+
+The WORKER_API_TOKEN must match the Vercel value exactly.
+
+Do not paste secrets into GitHub, source files or chat.
+
+Do not change SESSION_SECRET after encrypted authentication
+records have been saved.
+
+## 4. Vercel environment variables
+
+Configure these in Vercel:
+
+- SUPABASE_URL
+- SUPABASE_SERVICE_ROLE_KEY
+- SESSION_SECRET
+- WORKER_API_URL
+- WORKER_API_TOKEN
+- SITE_USER
+- SITE_PASSWORD
+
+WORKER_API_URL must be the public Railway service URL.
+
+## 5. Supabase
+
+Use only the new NEXORA Supabase project.
+
+The Website and Worker share these tables:
+
+- jarvis_pairing_state
+- jarvis_auth_state
+- jarvis_session_state
+- jarvis_worker_control
+- jarvis_pairing_notifications
+
+Do not connect an old Supabase project.
+
+Do not import old session records or encryption keys.
+
+The service-role key must only be used server-side.
+
+## 6. Worker API contract
+
+The Worker must implement:
+
+    GET /health
+
+    POST /v1/pairing/start
+
+    POST /v1/pairing/disconnect
+
+All Worker API routes except the public health endpoint
+must require the shared bearer token.
+
+### Start request
+
+    {
+      "pairingId": "UUID",
+      "method": "qr"
+    }
+
+or:
+
+    {
+      "pairingId": "UUID",
+      "method": "code"
+    }
+
+The Worker reads the pairing row from Supabase.
+
+For Pair Code mode, the Worker decrypts the phone number
+from the encrypted Supabase fields.
+
+Never accept a plaintext phone number in the Worker API body.
+
+### Disconnect request
+
+    {
+      "preserveSession": true
+    }
+
+Disconnect must stop the active socket without deleting
+saved authentication records.
+
+Logout/reset must be a separate operation.
+
+## 7. Session ownership
+
+- Only one Railway Worker instance may own the active socket.
+- Use one stable session ID.
+- Reuse the existing session ID after Worker restarts.
+- Persist authentication changes to Supabase.
+- Do not clear auth during pairing regeneration.
+- Do not clear auth during disconnect.
+- Handle duplicate start requests safely.
+- Handle expired pairing requests safely.
+
+## 8. WhatsApp confirmation
+
+After successful linking:
+
+- Save the auth state first.
+- Save the connected account JID.
+- Confirm only to the verified individual JID belonging
+  to the account that just linked.
+- Never send to groups, broadcasts or unverified @lid JIDs.
+- Use an idempotency record to avoid duplicate confirmations.
+
+Do not persist incoming message bodies.
+
+## 9. Deployment verification
+
+After the Worker is implemented and deployed:
+
+1. Confirm GET /health returns a healthy response.
+2. Confirm the Website can reach the Worker.
+3. Test QR pairing with the owner's own WhatsApp account.
+4. Test Pair Code pairing with the owner's own number.
+5. Confirm the session is saved in Supabase.
+6. Restart Railway and verify the same session is reused.
+7. Test disconnect and confirm auth records remain.
+8. Test reconnect.
+9. Confirm no duplicate connection messages are sent.
+10. Confirm no incoming message bodies are persisted.
+
+Do not declare the system production-ready until these
+checks have actually passed.
