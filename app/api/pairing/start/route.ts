@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { supabase } from "@/lib/supabase";
@@ -12,7 +13,9 @@ function jsonError(message: string, status: number) {
     { ok: false, error: message },
     {
       status,
-      headers: { "Cache-Control": "no-store" },
+      headers: {
+        "Cache-Control": "no-store",
+      },
     }
   );
 }
@@ -52,12 +55,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Never start a new pairing while a saved session is connected.
-    const { data: session, error: sessionError } = await supabase
-      .from("jarvis_session_state")
-      .select("status, account_jid")
-      .eq("id", 1)
-      .maybeSingle();
+    // Check existing WhatsApp session.
+    const { data: session, error: sessionError } =
+      await supabase
+        .from("jarvis_session_state")
+        .select("status, account_jid")
+        .eq("id", 1)
+        .maybeSingle();
 
     if (sessionError) throw sessionError;
 
@@ -68,12 +72,13 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Check the current pairing request.
-    const { data: current, error: currentError } = await supabase
-      .from("jarvis_pairing_state")
-      .select("pairing_id,status,expires_at")
-      .eq("id", 1)
-      .maybeSingle();
+    // Check existing pairing request.
+    const { data: current, error: currentError } =
+      await supabase
+        .from("jarvis_pairing_state")
+        .select("pairing_id,status,expires_at")
+        .eq("id", 1)
+        .maybeSingle();
 
     if (currentError) throw currentError;
 
@@ -107,15 +112,16 @@ export async function POST(req: NextRequest) {
       account_jid: null,
       error_message: null,
       created_at: nowIso,
-      expires_at: new Date(now.getTime() + 120_000).toISOString(),
+      expires_at: new Date(
+        now.getTime() + 120_000
+      ).toISOString(),
       updated_at: nowIso,
       phone_ciphertext: null,
       phone_iv: null,
       phone_auth_tag: null,
     };
 
-    // Encrypt the phone number before storing it.
-    // The plaintext number is never sent to Railway.
+    // Encrypt phone before saving to Supabase.
     if (method === "code") {
       const encrypted = encrypt(phone);
 
@@ -136,7 +142,7 @@ export async function POST(req: NextRequest) {
 
     try {
       workerResponse = await fetch(
-        `${workerUrl}/v1/pairing/start`,
+        `${workerUrl}/pairing/start`,
         {
           method: "POST",
           headers: {
@@ -151,7 +157,12 @@ export async function POST(req: NextRequest) {
           signal: AbortSignal.timeout(15_000),
         }
       );
-    } catch {
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Network error";
+
       await supabase
         .from("jarvis_pairing_state")
         .update({
@@ -162,7 +173,12 @@ export async function POST(req: NextRequest) {
         .eq("id", 1)
         .eq("pairing_id", pairingId);
 
-      return jsonError("Could not reach the Railway Worker.", 502);
+      console.error("Railway connection error:", message);
+
+      return jsonError(
+        "Could not reach the Railway Worker.",
+        502
+      );
     }
 
     const workerResult = await workerResponse
@@ -200,7 +216,9 @@ export async function POST(req: NextRequest) {
       },
       {
         status: 202,
-        headers: { "Cache-Control": "no-store" },
+        headers: {
+          "Cache-Control": "no-store",
+        },
       }
     );
   } catch (error) {
@@ -223,6 +241,9 @@ export async function POST(req: NextRequest) {
 
     console.error("Pairing start error:", error);
 
-    return jsonError("Pairing request could not be completed.", 500);
+    return jsonError(
+      "Pairing request could not be completed.",
+      500
+    );
   }
 }
