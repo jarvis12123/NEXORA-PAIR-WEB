@@ -1,8 +1,14 @@
 
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useState,
+} from "react";
+
 import { QRCodeSVG } from "qrcode.react";
+
 import {
   Activity,
   ArrowRight,
@@ -18,57 +24,74 @@ import {
   Wifi,
 } from "lucide-react";
 
-type Status = {
+type PairStatus = {
   status: string;
-  requested_method?: string;
+  requested_method?: string | null;
   qr_data?: string | null;
   pairing_code?: string | null;
   account_jid?: string | null;
   session_id?: string | null;
   last_saved_at?: string | null;
-  phone?: string | null;
+
   supabase_status?: string;
   supabase_ping_ms?: number | null;
+
   worker_ping_ms?: number | null;
   worker_healthy?: boolean;
+
   worker_instance_id?: string | null;
-  active_mode?: string | null;
-  heartbeat_at?: string | null;
+  worker_mode?: string | null;
+  worker_heartbeat_at?: string | null;
+
+  expires_at?: string | null;
   error_message?: string | null;
 };
 
-const pretty = (value: string) =>
-  value.replaceAll("_", " ").replace(/\b\w/g, (char) =>
-    char.toUpperCase()
-  );
+function pretty(value: string) {
+  return value
+    .replaceAll("_", " ")
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 export default function PairConsole() {
-  const [mode, setMode] = useState<"qr" | "code">("qr");
-  const [data, setData] = useState<Status | null>(null);
+  const [mode, setMode] =
+    useState<"qr" | "code">("qr");
+
+  const [data, setData] =
+    useState<PairStatus | null>(null);
+
   const [phone, setPhone] = useState("");
+
   const [busy, setBusy] = useState(false);
+
   const [error, setError] = useState("");
+
   const [notice, setNotice] = useState("");
 
   const load = useCallback(async () => {
     try {
-      const response = await fetch("/api/pairing/status", {
-        cache: "no-store",
-      });
+      const response = await fetch(
+        "/api/pairing/status",
+        {
+          cache: "no-store",
+        }
+      );
 
-      if (!response.ok) return;
-
-      const result = await response.json();
-      setData(result);
+      if (response.ok) {
+        setData(await response.json());
+      }
     } catch {
-      // Temporary network errors are handled by the next polling cycle.
+      // Retry on next polling cycle.
     }
   }, []);
 
   useEffect(() => {
-    load();
+    void load();
 
-    const timer = setInterval(load, 2500);
+    const timer = setInterval(
+      () => void load(),
+      2500
+    );
 
     return () => clearInterval(timer);
   }, [load]);
@@ -79,20 +102,27 @@ export default function PairConsole() {
     setNotice("");
 
     try {
-      const response = await fetch("/api/pairing/start", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          method: mode,
-          phone:
-            mode === "code"
-              ? phone.replace(/\D/g, "")
-              : undefined,
-          regenerate,
-        }),
-      });
+      const response = await fetch(
+        "/api/pairing/start",
+        {
+          method: "POST",
+
+          headers: {
+            "Content-Type": "application/json",
+          },
+
+          body: JSON.stringify({
+            method: mode,
+
+            phone:
+              mode === "code"
+                ? phone.replace(/\D/g, "")
+                : undefined,
+
+            regenerate,
+          }),
+        }
+      );
 
       const result = await response.json();
 
@@ -104,17 +134,19 @@ export default function PairConsole() {
 
       setNotice(
         mode === "qr"
-          ? "QR session requested. Keep this page open."
-          : "Pair code requested. Enter it in WhatsApp Linked Devices."
+          ? "QR pairing request started."
+          : "Pair Code request started."
       );
 
       await load();
-    } catch (err) {
+
+    } catch (e) {
       setError(
-        err instanceof Error
-          ? err.message
+        e instanceof Error
+          ? e.message
           : "Request failed"
       );
+
     } finally {
       setBusy(false);
     }
@@ -122,8 +154,8 @@ export default function PairConsole() {
 
   async function disconnect() {
     if (
-      !confirm(
-        "Disconnect WhatsApp while keeping the saved session?"
+      !window.confirm(
+        "Disconnect WhatsApp but preserve the saved session?"
       )
     ) {
       return;
@@ -150,16 +182,18 @@ export default function PairConsole() {
       }
 
       setNotice(
-        "Disconnect requested. Saved session was not deleted."
+        "Disconnect requested. Saved authentication was preserved."
       );
 
       await load();
-    } catch (err) {
+
+    } catch (e) {
       setError(
-        err instanceof Error
-          ? err.message
+        e instanceof Error
+          ? e.message
           : "Disconnect failed"
       );
+
     } finally {
       setBusy(false);
     }
@@ -168,32 +202,38 @@ export default function PairConsole() {
   async function copy(value: string) {
     try {
       await navigator.clipboard.writeText(value);
-      setNotice("Copied to clipboard.");
+
+      setNotice("Copied.");
+      setError("");
+
     } catch {
-      setError("Could not copy to clipboard.");
+      setError("Clipboard access failed.");
     }
   }
 
-  const connected = data?.status === "connected";
-
-  const supabaseConnected =
-    data?.supabase_status === "connected";
+  const connected =
+    data?.status === "connected";
 
   const workerHealthy =
     data?.worker_healthy === true;
 
   return (
     <main className="shell">
+
       <aside className="sidebar">
+
         <div className="brand">
           <div className="brandmark">J</div>
+
           <div>
             <b>J.A.R.V.I.S.</b>
             <small>PAIR CONSOLE / V2</small>
           </div>
         </div>
 
-        <div className="side-label">WORKSPACE</div>
+        <div className="side-label">
+          WORKSPACE
+        </div>
 
         <div className="nav active">
           <Cpu size={17} />
@@ -207,26 +247,34 @@ export default function PairConsole() {
 
         <div className="side-bottom">
           <ShieldCheck size={17} />
+
           <span>
             Private session
             <br />
-            <small>Encrypted · Server-side</small>
+            <small>
+              Encrypted · Server-side
+            </small>
           </span>
         </div>
+
       </aside>
 
       <section className="content">
+
         <header className="topbar">
+
           <div>
             <div className="eyebrow">
               DEVICE MANAGEMENT / 01
             </div>
 
-            <h1>Link your WhatsApp.</h1>
+            <h1>
+              Link your WhatsApp.
+            </h1>
 
             <p>
-              One secure connection. Your J.A.R.V.I.S.
-              workspace, ready.
+              One secure connection.
+              Your J.A.R.V.I.S. workspace, ready.
             </p>
           </div>
 
@@ -234,24 +282,35 @@ export default function PairConsole() {
             <span className="pulse" />
             SYSTEM SECURE
           </div>
+
         </header>
 
         <div className="grid">
+
           {/* PAIRING PANEL */}
 
           <section className="panel pair-panel">
+
             <div className="panel-head">
+
               <div>
                 <span className="eyebrow">
                   PAIRING METHOD
                 </span>
-                <h2>Choose a connection</h2>
+
+                <h2>
+                  Choose a connection
+                </h2>
               </div>
 
-              <span className="step">01 — 02</span>
+              <span className="step">
+                01 — 02
+              </span>
+
             </div>
 
             <div className="tabs">
+
               <button
                 className={
                   mode === "qr"
@@ -281,12 +340,16 @@ export default function PairConsole() {
                 <KeyRound size={17} />
                 Pair Code
               </button>
+
             </div>
 
             {mode === "qr" ? (
+
               <div className="qr-area">
+
                 {data?.qr_data &&
                 data.status === "qr" ? (
+
                   <div className="qr-frame">
                     <QRCodeSVG
                       value={data.qr_data}
@@ -295,8 +358,11 @@ export default function PairConsole() {
                       includeMargin
                     />
                   </div>
+
                 ) : (
+
                   <div className="qr-placeholder">
+
                     <QrCode size={48} />
 
                     <span>
@@ -307,33 +373,46 @@ export default function PairConsole() {
 
                     <small>
                       {connected
-                        ? "Your WhatsApp session is active"
+                        ? "WhatsApp session is active"
                         : "Start a new QR pairing session"}
                     </small>
+
                   </div>
+
                 )}
+
               </div>
+
             ) : (
+
               <div className="code-area">
+
                 <div className="phone-field">
-                  <label>WHATSAPP NUMBER</label>
+
+                  <label>
+                    WHATSAPP NUMBER
+                  </label>
 
                   <div className="phone-input">
+
                     <span>+</span>
 
                     <input
                       value={phone}
-                      onChange={(event) =>
-                        setPhone(event.target.value)
+                      onChange={(e) =>
+                        setPhone(e.target.value)
                       }
                       placeholder="94 7X XXX XXXX"
                       inputMode="numeric"
                     />
+
                   </div>
 
                   <small>
-                    Include country code. Example: 94771234567
+                    Include country code.
+                    Example: 94771234567
                   </small>
+
                 </div>
 
                 <div className="pair-code">
@@ -346,25 +425,31 @@ export default function PairConsole() {
                 <p className="muted center">
                   Your 8-character code appears here.
                 </p>
+
               </div>
+
             )}
 
             <div className="instructions">
+
               <div className="instruction-icon">
                 <Smartphone size={18} />
               </div>
 
               <div>
-                <b>Open WhatsApp on your phone</b>
+                <b>
+                  Open WhatsApp on your phone
+                </b>
 
                 <p>
-                  Settings → Linked devices → Link a device{" "}
+                  Settings → Linked devices
+                  → Link a device
                   {mode === "code"
-                    ? "→ Link with phone number instead"
-                    : "→ Scan this QR code"}
-                  .
+                    ? " → Link with phone number instead"
+                    : " → Scan this QR code"}.
                 </p>
               </div>
+
             </div>
 
             <button
@@ -372,11 +457,14 @@ export default function PairConsole() {
               disabled={
                 busy ||
                 connected ||
-                (mode === "code" &&
-                  phone.replace(/\D/g, "").length < 10)
+                (
+                  mode === "code" &&
+                  phone.replace(/\D/g, "").length < 10
+                )
               }
-              onClick={() => start(false)}
+              onClick={() => void start(false)}
             >
+
               {busy ? (
                 <RefreshCw
                   className="spin"
@@ -393,17 +481,21 @@ export default function PairConsole() {
                 : busy
                   ? "Please wait"
                   : `Start ${
-                      mode === "qr" ? "QR" : "Pair Code"
+                      mode === "qr"
+                        ? "QR"
+                        : "Pair Code"
                     } pairing`}
 
               <ArrowRight size={17} />
+
             </button>
 
             <div className="actions">
+
               <button
                 className="text-button"
                 disabled={busy || connected}
-                onClick={() => start(true)}
+                onClick={() => void start(true)}
               >
                 <RefreshCw size={14} />
                 Regenerate pairing
@@ -413,12 +505,13 @@ export default function PairConsole() {
                 <button
                   className="text-button danger"
                   disabled={busy}
-                  onClick={disconnect}
+                  onClick={() => void disconnect()}
                 >
                   <LogOut size={14} />
                   Disconnect
                 </button>
               )}
+
             </div>
 
             {error && (
@@ -432,18 +525,23 @@ export default function PairConsole() {
                 {notice}
               </div>
             )}
+
           </section>
 
-          {/* CONNECTION STATUS PANEL */}
+          {/* STATUS PANEL */}
 
           <section className="panel status-panel">
+
             <div className="panel-head">
+
               <div>
                 <span className="eyebrow">
                   LIVE MONITOR
                 </span>
 
-                <h2>Connection status</h2>
+                <h2>
+                  Connection status
+                </h2>
               </div>
 
               <span
@@ -456,9 +554,11 @@ export default function PairConsole() {
                 <i />
                 {pretty(data?.status || "idle")}
               </span>
+
             </div>
 
             <div className="status-hero">
+
               <div
                 className={
                   connected
@@ -480,16 +580,18 @@ export default function PairConsole() {
                   ? "WhatsApp is linked to your J.A.R.V.I.S. worker."
                   : "Start pairing to securely link your WhatsApp device."}
               </p>
+
             </div>
 
             <div className="metrics">
+
               <div>
                 <span>SUPABASE</span>
 
                 <b>
                   <i
                     className={
-                      supabaseConnected
+                      data?.supabase_status === "connected"
                         ? "dot green"
                         : "dot"
                     }
@@ -538,7 +640,7 @@ export default function PairConsole() {
 
                 <b className="mono">
                   {data?.session_id
-                    ? data.session_id.slice(0, 13) + "…"
+                    ? `${data.session_id.slice(0, 13)}…`
                     : "Not assigned"}
                 </b>
               </div>
@@ -554,6 +656,7 @@ export default function PairConsole() {
                     : "—"}
                 </b>
               </div>
+
             </div>
 
             {data?.worker_instance_id && (
@@ -563,32 +666,57 @@ export default function PairConsole() {
               </div>
             )}
 
+            {data?.worker_mode && (
+              <div className="account">
+                <span>WORKER MODE</span>
+                <b>{pretty(data.worker_mode)}</b>
+              </div>
+            )}
+
+            {data?.worker_heartbeat_at && (
+              <div className="account">
+                <span>WORKER HEARTBEAT</span>
+                <b>
+                  {new Date(
+                    data.worker_heartbeat_at
+                  ).toLocaleString()}
+                </b>
+              </div>
+            )}
+
             {data?.account_jid && (
               <div className="account">
+
                 <span>LINKED ACCOUNT JID</span>
 
                 <b>{data.account_jid}</b>
 
                 <button
                   onClick={() =>
-                    copy(data.account_jid!)
+                    void copy(data.account_jid!)
                   }
                   aria-label="Copy JID"
                 >
                   <Copy size={15} />
                 </button>
+
               </div>
             )}
 
             <div className="privacy">
+
               <ShieldCheck size={17} />
 
               <p>
-                <b>Your session stays private.</b>
+                <b>
+                  Your session stays private.
+                </b>
                 <br />
-                Authentication data is encrypted before
-                storage. Secret keys never reach this browser.
+                Authentication data is encrypted
+                before storage. Secret keys never
+                reach this browser.
               </p>
+
             </div>
 
             {data?.error_message && (
@@ -596,7 +724,9 @@ export default function PairConsole() {
                 {data.error_message}
               </div>
             )}
+
           </section>
+
         </div>
 
         <footer>
@@ -609,7 +739,9 @@ export default function PairConsole() {
             Secure pairing interface
           </span>
         </footer>
+
       </section>
+
     </main>
   );
 }
