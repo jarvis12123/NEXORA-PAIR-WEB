@@ -23,6 +23,11 @@ type WorkerStatus = {
   };
 };
 
+const noStoreHeaders = {
+  "Cache-Control": "no-store, max-age=0",
+  "X-Content-Type-Options": "nosniff",
+};
+
 export async function GET() {
   try {
     const startedAt = Date.now();
@@ -64,22 +69,22 @@ export async function GET() {
     const session = sessionResult.data;
     const control = controlResult.data;
 
+    const workerUrl = env("WORKER_API_URL").replace(/\/+$/, "");
+    const workerToken = env("WORKER_API_TOKEN");
+
     let workerHealthy = false;
     let workerPing: number | null = null;
     let workerStatus: WorkerStatus | null = null;
 
-    // Public health check.
+    // 1. Check whether the Railway HTTP server is reachable.
     try {
       const healthStarted = Date.now();
 
-      const healthResponse = await fetch(
-        `${env("WORKER_API_URL").replace(/\/+$/, "")}/health`,
-        {
-          method: "GET",
-          cache: "no-store",
-          signal: AbortSignal.timeout(5000),
-        }
-      );
+      const healthResponse = await fetch(`${workerUrl}/health`, {
+        method: "GET",
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      });
 
       workerPing = Date.now() - healthStarted;
       workerHealthy = healthResponse.ok;
@@ -87,24 +92,27 @@ export async function GET() {
       workerHealthy = false;
     }
 
-    // Authenticated live worker status.
+    // 2. Check authenticated live WhatsApp status.
     if (workerHealthy) {
       try {
-        const statusResponse = await fetch(
-          `${env("WORKER_API_URL").replace(/\/+$/, "")}/status`,
-          {
-            method: "GET",
-            headers: {
-              Authorization: `Bearer ${env("WORKER_API_TOKEN")}`,
-            },
-            cache: "no-store",
-            signal: AbortSignal.timeout(5000),
-          }
-        );
+        const statusResponse = await fetch(`${workerUrl}/status`, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${workerToken}`,
+          },
+          cache: "no-store",
+          signal: AbortSignal.timeout(5000),
+        });
 
         if (statusResponse.ok) {
-          workerStatus =
+          const result =
             (await statusResponse.json()) as WorkerStatus;
+
+          if (result.success === true) {
+            workerStatus = result;
+          } else {
+            workerHealthy = false;
+          }
         } else {
           workerHealthy = false;
         }
@@ -117,45 +125,62 @@ export async function GET() {
       !!pairing?.expires_at &&
       new Date(pairing.expires_at).getTime() <= Date.now();
 
+    // A live connection requires BOTH Worker confirmations.
     const liveConnected =
       workerHealthy &&
       workerStatus?.success === true &&
       workerStatus.whatsapp?.connected === true &&
       workerStatus.worker?.socket_active === true;
 
-    let status = "idle";
+    let status: string;
 
     if (liveConnected) {
       status = "connected";
+    } else if (!workerHealthy) {
+      status = "worker_offline";
     } else if (
       pairing &&
       ["starting", "qr", "code"].includes(pairing.status)
     ) {
       status = isExpired ? "expired" : pairing.status;
-    } else if (!workerHealthy) {
-      status = "worker_offline";
     } else {
-      status =
-        workerStatus?.whatsapp?.session_status ||
-        session?.status ||
-        pairing?.status ||
-        "idle";
+      // Never trust an old "connected" database value.
+      const workerSessionStatus =
+        workerStatus?.whatsapp?.session_status;
+
+      if (
+        workerSessionStatus === "connected" ||
+        session?.status === "connected"
+      ) {
+        status = "disconnected";
+      } else {
+        status =
+          workerSessionStatus ||
+          session?.status ||
+          pairing?.status ||
+          "idle";
+      }
     }
 
-    // Do not expose expired QR or pairing codes.
+    // Only expose pairing data while the Worker is reachable,
+    // the request is active, and the request has not expired.
+    const pairingIsAvailable =
+      workerHealthy && !isExpired;
+
     const qrData =
-      !isExpired && status === "qr"
+      pairingIsAvailable && status === "qr"
         ? pairing?.qr_data ?? null
         : null;
 
     const pairingCode =
-      !isExpired && status === "code"
+      pairingIsAvailable && status === "code"
         ? pairing?.pairing_code ?? null
         : null;
 
     return NextResponse.json(
       {
         pairing_id: pairing?.pairing_id ?? null,
+
         status,
 
         requested_method:
@@ -164,12 +189,11 @@ export async function GET() {
         qr_data: qrData,
         pairing_code: pairingCode,
 
-        account_jid:
-          workerStatus?.whatsapp?.connected
-            ? session?.account_jid ||
-              pairing?.account_jid ||
-              null
-            : null,
+        account_jid: liveConnected
+          ? session?.account_jid ||
+            pairing?.account_jid ||
+            null
+          : null,
 
         session_id: session?.session_id ?? null,
 
@@ -178,10 +202,11 @@ export async function GET() {
           session?.last_saved_at ??
           null,
 
-        connected_at:
-          workerStatus?.whatsapp?.connected_at ??
-          session?.connected_at ??
-          null,
+        connected_at: liveConnected
+          ? workerStatus?.whatsapp?.connected_at ??
+            session?.connected_at ??
+            null
+          : null,
 
         error_message:
           pairing?.error_message ?? null,
@@ -208,10 +233,7 @@ export async function GET() {
         expires_at: pairing?.expires_at ?? null,
       },
       {
-        headers: {
-          "Cache-Control": "no-store, max-age=0",
-          "X-Content-Type-Options": "nosniff",
-        },
+        headers: noStoreHeaders,
       }
     );
   } catch (error) {
@@ -228,9 +250,7 @@ export async function GET() {
       },
       {
         status: 500,
-        headers: {
-          "Cache-Control": "no-store, max-age=0",
-        },
+        headers: noStoreHeaders,
       }
     );
   }
