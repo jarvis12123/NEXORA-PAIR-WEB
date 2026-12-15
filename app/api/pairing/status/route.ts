@@ -1,9 +1,27 @@
+
 import { NextResponse } from "next/server";
 import { supabase } from "@/lib/supabase";
 import { env } from "@/lib/env";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+type WorkerStatus = {
+  success?: boolean;
+  worker?: {
+    status?: string;
+    active_mode?: string | null;
+    socket_active?: boolean;
+    heartbeat_at?: string | null;
+  };
+  whatsapp?: {
+    connected?: boolean;
+    session_status?: string;
+    connected_at?: string | null;
+    last_saved_at?: string | null;
+    updated_at?: string | null;
+  };
+};
 
 export async function GET() {
   try {
@@ -21,69 +39,110 @@ export async function GET() {
 
         supabase
           .from("jarvis_session_state")
-          .select("session_id,status,last_saved_at,account_jid")
+          .select(
+            "session_id,status,last_saved_at,account_jid,connected_at"
+          )
           .eq("id", 1)
           .maybeSingle(),
 
         supabase
           .from("jarvis_worker_control")
-          .select("worker_instance_id,active_mode,heartbeat_at")
+          .select(
+            "worker_instance_id,active_mode,heartbeat_at"
+          )
           .eq("id", 1)
           .maybeSingle(),
       ]);
-
-    const supabasePing = Date.now() - startedAt;
 
     if (pairingResult.error) throw pairingResult.error;
     if (sessionResult.error) throw sessionResult.error;
     if (controlResult.error) throw controlResult.error;
 
-    let workerPing: number | null = null;
-    let workerHealthy = false;
-
-    try {
-      const workerStartedAt = Date.now();
-
-      const response = await fetch(
-        `${env("WORKER_API_URL").replace(/\/+$/, "")}/health`,
-        {
-          method: "GET",
-          cache: "no-store",
-          signal: AbortSignal.timeout(5_000),
-        }
-      );
-
-      workerPing = Date.now() - workerStartedAt;
-      workerHealthy = response.ok;
-    } catch {
-      workerHealthy = false;
-    }
+    const supabasePing = Date.now() - startedAt;
 
     const pairing = pairingResult.data;
     const session = sessionResult.data;
     const control = controlResult.data;
 
+    let workerHealthy = false;
+    let workerPing: number | null = null;
+    let workerStatus: WorkerStatus | null = null;
+
+    // Public health check.
+    try {
+      const healthStarted = Date.now();
+
+      const healthResponse = await fetch(
+        `${env("WORKER_API_URL").replace(/\/+$/, "")}/health`,
+        {
+          method: "GET",
+          cache: "no-store",
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+
+      workerPing = Date.now() - healthStarted;
+      workerHealthy = healthResponse.ok;
+    } catch {
+      workerHealthy = false;
+    }
+
+    // Authenticated live worker status.
+    if (workerHealthy) {
+      try {
+        const statusResponse = await fetch(
+          `${env("WORKER_API_URL").replace(/\/+$/, "")}/status`,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${env("WORKER_API_TOKEN")}`,
+            },
+            cache: "no-store",
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+
+        if (statusResponse.ok) {
+          workerStatus =
+            (await statusResponse.json()) as WorkerStatus;
+        } else {
+          workerHealthy = false;
+        }
+      } catch {
+        workerHealthy = false;
+      }
+    }
+
     const isExpired =
       !!pairing?.expires_at &&
       new Date(pairing.expires_at).getTime() <= Date.now();
 
+    const liveConnected =
+      workerHealthy &&
+      workerStatus?.success === true &&
+      workerStatus.whatsapp?.connected === true &&
+      workerStatus.worker?.socket_active === true;
+
     let status = "idle";
 
-    if (session?.status === "connected") {
+    if (liveConnected) {
       status = "connected";
     } else if (
       pairing &&
       ["starting", "qr", "code"].includes(pairing.status)
     ) {
       status = isExpired ? "expired" : pairing.status;
+    } else if (!workerHealthy) {
+      status = "worker_offline";
     } else {
       status =
+        workerStatus?.whatsapp?.session_status ||
         session?.status ||
         pairing?.status ||
         "idle";
     }
 
-    // Never expose expired QR data or pairing codes.
+    // Do not expose expired QR or pairing codes.
     const qrData =
       !isExpired && status === "qr"
         ? pairing?.qr_data ?? null
@@ -106,12 +165,23 @@ export async function GET() {
         pairing_code: pairingCode,
 
         account_jid:
-          session?.account_jid ||
-          pairing?.account_jid ||
-          null,
+          workerStatus?.whatsapp?.connected
+            ? session?.account_jid ||
+              pairing?.account_jid ||
+              null
+            : null,
 
         session_id: session?.session_id ?? null,
-        last_saved_at: session?.last_saved_at ?? null,
+
+        last_saved_at:
+          workerStatus?.whatsapp?.last_saved_at ??
+          session?.last_saved_at ??
+          null,
+
+        connected_at:
+          workerStatus?.whatsapp?.connected_at ??
+          session?.connected_at ??
+          null,
 
         error_message:
           pairing?.error_message ?? null,
@@ -126,16 +196,21 @@ export async function GET() {
           control?.worker_instance_id ?? null,
 
         worker_mode:
-          control?.active_mode ?? null,
+          workerStatus?.worker?.active_mode ??
+          control?.active_mode ??
+          null,
 
         worker_heartbeat_at:
-          control?.heartbeat_at ?? null,
+          workerStatus?.worker?.heartbeat_at ??
+          control?.heartbeat_at ??
+          null,
 
         expires_at: pairing?.expires_at ?? null,
       },
       {
         headers: {
           "Cache-Control": "no-store, max-age=0",
+          "X-Content-Type-Options": "nosniff",
         },
       }
     );
