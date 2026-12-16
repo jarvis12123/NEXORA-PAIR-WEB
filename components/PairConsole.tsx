@@ -17,6 +17,8 @@ type PairStatus = {
   ok?: boolean;
   uid?: string;
   status: string;
+  session_status?: string | null;
+  error?: string;
   requested_method?: string | null;
   qr_data?: string | null;
   pairing_code?: string | null;
@@ -45,7 +47,10 @@ export default function PairConsole() {
   const [checking, setChecking] = useState(true);
 
   const connected = data?.status === "connected";
-  const active = ["starting", "qr", "code"].includes(data?.status ?? "");
+
+  const active = ["starting", "qr", "code"].includes(
+    data?.status ?? ""
+  );
 
   const load = useCallback(async () => {
     try {
@@ -98,14 +103,19 @@ export default function PairConsole() {
         },
         body: JSON.stringify({
           method,
-          phone: method === "code" ? phone.replace(/\D/g, "") : undefined,
+          phone:
+            method === "code"
+              ? phone.replace(/\D/g, "")
+              : undefined,
         }),
       });
 
       const result = await response.json();
 
       if (!response.ok) {
-        throw new Error(result.error || "Could not start pairing.");
+        throw new Error(
+          result.error || "Could not start pairing."
+        );
       }
 
       setNotice(
@@ -115,7 +125,9 @@ export default function PairConsole() {
       await load();
     } catch (cause) {
       setError(
-        cause instanceof Error ? cause.message : "Pairing request failed."
+        cause instanceof Error
+          ? cause.message
+          : "Pairing request failed."
       );
     } finally {
       setBusy(false);
@@ -136,14 +148,21 @@ export default function PairConsole() {
       const result = await response.json();
 
       if (!response.ok) {
-        throw new Error(result.error || "Could not cancel pairing.");
+        throw new Error(
+          result.error || "Could not cancel pairing."
+        );
       }
 
-      setNotice("Pairing cancelled. Saved session data was preserved.");
+      setNotice(
+        "Pairing cancelled. Saved session data was preserved."
+      );
+
       await load();
     } catch (cause) {
       setError(
-        cause instanceof Error ? cause.message : "Cancel request failed."
+        cause instanceof Error
+          ? cause.message
+          : "Cancel request failed."
       );
     } finally {
       setBusy(false);
@@ -165,6 +184,7 @@ export default function PairConsole() {
       <header className="pair-header">
         <div className="brand">
           <div className="brand-mark">N</div>
+
           <div>
             <strong>NEXORA</strong>
             <span>J.A.R.V.I.S. DEVICE PAIRING</span>
@@ -178,11 +198,16 @@ export default function PairConsole() {
       </header>
 
       <section className="pair-intro">
-        <span className="eyebrow">SECURE WHATSAPP CONNECTION</span>
+        <span className="eyebrow">
+          SECURE WHATSAPP CONNECTION
+        </span>
+
         <h1>Link your WhatsApp.</h1>
+
         <p>
-          Connect your WhatsApp device to your own J.A.R.V.I.S. UID.
-          Your saved session remains on the server.
+          Connect your WhatsApp device to your own
+          J.A.R.V.I.S. UID. Your saved session remains
+          on the server.
         </p>
       </section>
 
@@ -192,16 +217,25 @@ export default function PairConsole() {
             <span className="eyebrow">PAIRING METHOD</span>
             <h2>Choose how to connect</h2>
           </div>
-          <span className={`state-pill ${connected ? "online" : ""}`}>
+
+          <span
+            className={`state-pill ${connected ? "online" : ""}`}
+          >
             <i />
-            {checking ? "Checking" : pretty(data?.status ?? "not paired")}
+            {checking
+              ? "Checking"
+              : pretty(data?.status ?? "not paired")}
           </span>
         </div>
 
         <div className="method-tabs">
           <button
             type="button"
-            className={method === "qr" ? "method-tab selected" : "method-tab"}
+            className={
+              method === "qr"
+                ? "method-tab selected"
+                : "method-tab"
+            }
             onClick={() => {
               setMethod("qr");
               setError("");
@@ -214,7 +248,11 @@ export default function PairConsole() {
 
           <button
             type="button"
-            className={method === "code" ? "method-tab selected" : "method-tab"}
+            className={
+              method === "code"
+                ? "method-tab selected"
+                : "method-tab"
+            }
             onClick={() => {
               setMethod("code");
               setError("");
@@ -240,9 +278,13 @@ export default function PairConsole() {
             ) : (
               <div className="qr-empty">
                 <QrCode size={48} />
+
                 <strong>
-                  {connected ? "WhatsApp linked" : "Your QR code appears here"}
+                  {connected
+                    ? "WhatsApp linked"
+                    : "Your QR code appears here"}
                 </strong>
+
                 <span>
                   {connected
                     ? "Your WhatsApp account is connected."
@@ -253,13 +295,19 @@ export default function PairConsole() {
           </div>
         ) : (
           <div className="code-stage">
-            <label htmlFor="phone-number">WHATSAPP NUMBER</label>
+            <label htmlFor="phone-number">
+              WHATSAPP NUMBER
+            </label>
+
             <div className="phone-field">
               <span>+</span>
+
               <input
                 id="phone-number"
                 value={phone}
-                onChange={(event) => setPhone(event.target.value)}
+                onChange={(event) =>
+                  setPhone(event.target.value)
+                }
                 placeholder="94 7X XXX XXXX"
                 inputMode="numeric"
                 autoComplete="tel"
@@ -268,18 +316,25 @@ export default function PairConsole() {
             </div>
 
             <div className="pair-code">
-              {data?.status === "code" && data.pairing_code
+              {data?.status === "code" &&
+              data.pairing_code
                 ? data.pairing_code
                 : "— — — —   — — — —"}
             </div>
-            <p>Enter the international phone number with country code.</p>
+
+            <p>
+              Enter the international phone number with
+              country code.
+            </p>
           </div>
         )}
 
         <div className="instructions">
           <Smartphone size={20} />
+
           <div>
             <strong>Open WhatsApp on your phone</strong>
+
             <span>
               Settings → Linked devices → Link a device
               {method === "code"
@@ -297,7 +352,9 @@ export default function PairConsole() {
             disabled={
               busy ||
               (method === "code" &&
-                !/^[1-9]\d{9,14}$/.test(phone.replace(/\D/g, "")))
+                !/^[1-9]\d{9,14}$/.test(
+                  phone.replace(/\D/g, "")
+                ))
             }
           >
             {busy ? (
@@ -307,6 +364,7 @@ export default function PairConsole() {
             ) : (
               <KeyRound size={17} />
             )}
+
             {busy ? "Please wait..." : "Start pairing"}
           </button>
         )}
@@ -318,40 +376,65 @@ export default function PairConsole() {
             onClick={() => void cancelPairing()}
             disabled={busy}
           >
-            {busy ? "Please wait..." : "Cancel current pairing"}
+            {busy
+              ? "Please wait..."
+              : "Cancel current pairing"}
           </button>
         )}
 
         {connected && (
           <div className="success-panel">
             <ShieldCheck size={20} />
+
             <div>
-              <strong>WhatsApp successfully linked</strong>
-              <span>Your pairing credentials have been saved.</span>
+              <strong>
+                WhatsApp successfully linked
+              </strong>
+
+              <span>
+                Your pairing credentials have been saved.
+              </span>
             </div>
           </div>
         )}
 
-        {error && <div className="message error">{error}</div>}
-        {notice && <div className="message">{notice}</div>}
+        {error && (
+          <div className="message error" role="alert">
+            {error}
+          </div>
+        )}
+
+        {notice && (
+          <div className="message" role="status">
+            {notice}
+          </div>
+        )}
       </section>
 
       {data?.uid && (
         <section className="details-card">
           <div className="details-heading">
             <div>
-              <span className="eyebrow">YOUR BOT IDENTITY</span>
+              <span className="eyebrow">
+                YOUR BOT IDENTITY
+              </span>
+
               <h2>Connection details</h2>
             </div>
+
             <Wifi size={20} />
           </div>
 
           <div className="detail-row">
             <span>UID</span>
+
             <strong>{data.uid}</strong>
+
             <button
               type="button"
-              onClick={() => void copy(data.uid!, "UID")}
+              onClick={() =>
+                void copy(data.uid!, "UID")
+              }
               aria-label="Copy UID"
             >
               <Copy size={16} />
@@ -361,10 +444,17 @@ export default function PairConsole() {
           {connected && data.account_jid && (
             <div className="detail-row">
               <span>WHATSAPP ACCOUNT</span>
+
               <strong>{data.account_jid}</strong>
+
               <button
                 type="button"
-                onClick={() => void copy(data.account_jid!, "WhatsApp account")}
+                onClick={() =>
+                  void copy(
+                    data.account_jid!,
+                    "WhatsApp account"
+                  )
+                }
                 aria-label="Copy WhatsApp account"
               >
                 <Copy size={16} />
@@ -374,20 +464,35 @@ export default function PairConsole() {
 
           <div className="detail-row">
             <span>SESSION STATUS</span>
-            <strong>{pretty(data.session_status ?? data.status)}</strong>
+
+            <strong>
+              {pretty(
+                data.session_status ?? data.status
+              )}
+            </strong>
           </div>
 
           {connected && data.connected_at && (
             <div className="detail-row">
               <span>CONNECTED AT</span>
-              <strong>{new Date(data.connected_at).toLocaleString()}</strong>
+
+              <strong>
+                {new Date(
+                  data.connected_at
+                ).toLocaleString()}
+              </strong>
             </div>
           )}
 
           {data.last_saved_at && (
             <div className="detail-row">
               <span>LAST SESSION SAVE</span>
-              <strong>{new Date(data.last_saved_at).toLocaleString()}</strong>
+
+              <strong>
+                {new Date(
+                  data.last_saved_at
+                ).toLocaleString()}
+              </strong>
             </div>
           )}
         </section>
@@ -395,12 +500,16 @@ export default function PairConsole() {
 
       <div className="privacy-note">
         <ShieldCheck size={17} />
+
         <span>
-          Capability-based access · Encrypted session storage · No password login
+          Capability-based access · Encrypted session
+          storage · No password login
         </span>
       </div>
 
-      <footer>NEXORA · J.A.R.V.I.S. PAIR WEB</footer>
+      <footer>
+        NEXORA · J.A.R.V.I.S. PAIR WEB
+      </footer>
     </main>
   );
 }
