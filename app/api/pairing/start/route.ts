@@ -1,35 +1,75 @@
 
 import { NextRequest, NextResponse } from "next/server";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { supabase } from "@/lib/supabase";
 import { encrypt } from "@/lib/crypto";
 import { env } from "@/lib/env";
+import {
+  getCapabilityFromRequest,
+  saveCapabilityToken,
+  setCapabilityCookie,
+} from "@/lib/capability";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-type WorkerStatus = {
-  success?: boolean;
-  worker?: {
-    socket_active?: boolean;
-    active_mode?: string;
-  };
-  whatsapp?: {
-    connected?: boolean;
-    session_status?: string;
-  };
-};
+type PairMethod = "qr" | "code";
 
 function jsonError(message: string, status: number) {
   return NextResponse.json(
     { ok: false, error: message },
     {
       status,
-      headers: {
-        "Cache-Control": "no-store",
-      },
+      headers: { "Cache-Control": "no-store" },
     }
   );
+}
+
+function validOrigin(request: NextRequest): boolean {
+  const origin = request.headers.get("origin");
+  if (!origin) return false;
+
+  try {
+    return new URL(origin).origin === request.nextUrl.origin;
+  } catch {
+    return false;
+  }
+}
+
+function rateBucket(request: NextRequest, scope: string): string {
+  const forwarded =
+    request.headers.get("x-vercel-forwarded-for") ??
+    request.headers.get("x-forwarded-for") ??
+    "unknown";
+
+  const ip = forwarded.split(",")[0].trim();
+
+  return createHash("sha256")
+    .update(`${scope}:${ip}`)
+    .digest("hex");
+}
+
+async function consumeRateLimit(
+  request: NextRequest,
+  scope: string,
+  limit: number,
+  windowSeconds: number
+): Promise<boolean> {
+  const { data, error } = await supabase.rpc(
+    "jarvis_consume_pair_rate_limit",
+    {
+      p_bucket_key: rateBucket(request, scope),
+      p_limit: limit,
+      p_window_seconds: windowSeconds,
+    }
+  );
+
+  if (error) {
+    console.error("Pair rate limit error:", error.message);
+    throw new Error("Rate limiting is temporarily unavailable.");
+  }
+
+  return data === true;
 }
 
 async function workerRequest(
@@ -37,9 +77,9 @@ async function workerRequest(
   method: "GET" | "POST",
   body?: Record<string, unknown>
 ): Promise<Response> {
-  const workerUrl = env("WORKER_API_URL").replace(/\/+$/, "");
+  const base = env("WORKER_API_URL").replace(/\/+$/, "");
 
-  return fetch(`${workerUrl}${path}`, {
+  return fetch(`${base}${path}`, {
     method,
     headers: {
       Authorization: `Bearer ${env("WORKER_API_TOKEN")}`,
@@ -47,28 +87,73 @@ async function workerRequest(
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
     cache: "no-store",
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(12_000),
   });
 }
 
-export async function POST(req: NextRequest) {
+async function createBotForNewCapability() {
+  const botId = randomUUID();
+  const sessionId = randomUUID();
+
+  const { data: bot, error: botError } = await supabase
+    .from("jarvis_bot_instances")
+    .insert({
+      id: botId,
+      bot_name: "J.A.R.V.I.S.",
+      status: "pairing_pending",
+    })
+    .select("id,uid,status")
+    .single();
+
+  if (botError || !bot) {
+    throw new Error("Could not create your Bot instance.");
+  }
+
+  const { error: sessionError } = await supabase
+    .from("jarvis_bot_session_state")
+    .insert({
+      bot_id: botId,
+      session_id: sessionId,
+      status: "idle",
+    });
+
+  if (sessionError) {
+    await supabase
+      .from("jarvis_bot_instances")
+      .delete()
+      .eq("id", botId);
+
+    throw new Error("Could not initialize your Bot session.");
+  }
+
+  return { bot, sessionId };
+}
+
+export async function POST(request: NextRequest) {
   let pairingId: string | null = null;
+  let createdBotId: string | null = null;
 
   try {
+    if (!validOrigin(request)) {
+      return jsonError("Invalid request origin.", 403);
+    }
+
+    if (!(await consumeRateLimit(request, "pair-start-ip", 8, 300))) {
+      return jsonError("Too many pairing requests. Try again later.", 429);
+    }
+
     let body: {
       method?: unknown;
       phone?: unknown;
-      regenerate?: unknown;
     };
 
     try {
-      body = await req.json();
+      body = await request.json();
     } catch {
-      return jsonError("Invalid JSON request body.", 400);
+      return jsonError("Invalid JSON request.", 400);
     }
 
     const method = body.method;
-    const regenerate = body.regenerate === true;
 
     if (method !== "qr" && method !== "code") {
       return jsonError("Method must be qr or code.", 400);
@@ -79,297 +164,262 @@ export async function POST(req: NextRequest) {
         ? body.phone.replace(/\D/g, "")
         : "";
 
-    if (
-      method === "code" &&
-      !/^[1-9]\d{9,14}$/.test(phone)
-    ) {
+    if (method === "code" && !/^[1-9]\d{9,14}$/.test(phone)) {
       return jsonError(
         "Enter a valid international phone number without +.",
         400
       );
     }
 
-    // 1. Verify Railway Worker health.
-    let healthResponse: Response;
+    let capability = await getCapabilityFromRequest(request);
+    let rawToken: string | null = null;
+    let botId: string;
+    let sessionId: string;
+    let uid: string;
 
-    try {
-      const workerUrl = env("WORKER_API_URL").replace(/\/+$/, "");
+    if (capability) {
+      botId = capability.botId;
 
-      healthResponse = await fetch(`${workerUrl}/health`, {
-        method: "GET",
-        cache: "no-store",
-        signal: AbortSignal.timeout(5000),
-      });
-    } catch {
-      return jsonError(
-        "Railway Worker is unreachable. Please try again later.",
-        502
-      );
-    }
+      const { data: bot, error: botError } = await supabase
+        .from("jarvis_bot_instances")
+        .select("id,uid,status")
+        .eq("id", botId)
+        .maybeSingle();
 
-    if (!healthResponse.ok) {
-      return jsonError(
-        "Railway Worker is not healthy.",
-        503
-      );
-    }
-
-    // 2. Read authenticated live Worker status.
-    let liveStatus: WorkerStatus;
-
-    try {
-      const statusResponse = await workerRequest(
-        "/status",
-        "GET"
-      );
-
-      if (!statusResponse.ok) {
-        return jsonError(
-          "Could not verify the current WhatsApp connection.",
-          statusResponse.status === 401 ? 502 : 503
-        );
+      if (botError || !bot) {
+        return jsonError("Your Bot access is unavailable.", 401);
       }
 
-      liveStatus =
-        (await statusResponse.json()) as WorkerStatus;
+      const { data: session, error: sessionError } = await supabase
+        .from("jarvis_bot_session_state")
+        .select("session_id,status")
+        .eq("bot_id", botId)
+        .maybeSingle();
 
-      if (liveStatus.success !== true) {
-        return jsonError(
-          "Railway Worker returned an invalid status.",
-          502
-        );
+      if (sessionError || !session) {
+        return jsonError("Your Bot session was not found.", 404);
       }
-    } catch {
-      return jsonError(
-        "Could not read the Railway Worker status.",
-        502
+
+      sessionId = session.session_id;
+      uid = bot.uid;
+
+      if (session.status === "connected") {
+        return jsonError("This WhatsApp session is already connected.", 409);
+      }
+
+      const allowed = await consumeRateLimit(
+        request,
+        `pair-start-${botId}`,
+        5,
+        300
       );
+
+      if (!allowed) {
+        return jsonError("Pairing limit reached. Try again later.", 429);
+      }
+    } else {
+      const created = await createBotForNewCapability();
+
+      botId = created.bot.id;
+      sessionId = created.sessionId;
+      uid = created.bot.uid;
+      createdBotId = botId;
+
+      rawToken = await saveCapabilityToken(botId);
     }
 
-    // 3. Never replace a genuinely connected WhatsApp session.
-    const liveConnected =
-      liveStatus.whatsapp?.connected === true &&
-      liveStatus.worker?.socket_active === true;
+    // Do not create duplicate active requests for this Bot.
+    const { data: activePairing, error: activeError } = await supabase
+      .from("jarvis_bot_pairing_requests")
+      .select("pairing_id,status,expires_at,requested_method")
+      .eq("bot_id", botId)
+      .in("status", ["queued", "starting", "qr", "code"])
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
 
-    if (liveConnected) {
+    if (activeError) {
+      throw new Error("Could not check existing pairing requests.");
+    }
+
+    if (
+      activePairing?.expires_at &&
+      new Date(activePairing.expires_at).getTime() > Date.now()
+    ) {
       return jsonError(
-        "WhatsApp is already connected. Disconnect the existing connection before starting a new pairing.",
+        "A pairing request is already active. Wait for it to finish or expire.",
         409
       );
     }
 
-    const socketActive =
-      liveStatus.worker?.socket_active === true;
+    // Confirm Worker is reachable.
+    const workerBase = env("WORKER_API_URL").replace(/\/+$/, "");
+    const health = await fetch(`${workerBase}/health`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+    });
 
-    // 4. Read current database session.
-    const { data: session, error: sessionError } =
-      await supabase
-        .from("jarvis_session_state")
-        .select("status, account_jid")
-        .eq("id", 1)
-        .maybeSingle();
+    if (!health.ok) {
+      return jsonError("Railway Worker is not healthy.", 503);
+    }
 
-    if (sessionError) throw sessionError;
+    // Worker status is per Bot and per session.
+    const statusResponse = await workerRequest(
+      `/status?botId=${encodeURIComponent(botId)}&sessionId=${encodeURIComponent(sessionId)}`,
+      "GET"
+    );
 
-    // A stale database status must not block a new pairing.
-    // The authenticated live Worker status is authoritative.
+    if (!statusResponse.ok) {
+      return jsonError("Could not verify the Bot session with Railway.", 502);
+    }
 
-    // 5. Read existing pairing request.
-    const { data: current, error: currentError } =
-      await supabase
-        .from("jarvis_pairing_state")
-        .select("pairing_id,status,expires_at")
-        .eq("id", 1)
-        .maybeSingle();
+    const workerStatus = await statusResponse.json();
 
-    if (currentError) throw currentError;
+    if (workerStatus?.success !== true) {
+      return jsonError("Railway returned an invalid session status.", 502);
+    }
 
-    const pendingStatuses = [
-      "starting",
-      "qr",
-      "code",
-    ];
-
-    const currentIsPending =
-      !!current &&
-      pendingStatuses.includes(current.status) &&
-      !!current.expires_at &&
-      new Date(current.expires_at).getTime() > Date.now();
-
-    if (currentIsPending && !regenerate) {
+    if (
+      workerStatus?.whatsapp?.session_status === "connected" ||
+      workerStatus?.worker?.socket_active === true
+    ) {
       return jsonError(
-        "A pairing request is already active. Use Regenerate pairing to replace it.",
+        "This Bot already has an active WhatsApp connection or pairing.",
         409
       );
     }
 
-    // 6. If an old pairing socket is active, stop it safely.
-    // This operation preserves the saved authentication records.
-    if (socketActive) {
-      if (!regenerate) {
-        return jsonError(
-          "A WhatsApp socket is already active. Use Regenerate pairing only if you want to replace the current pending pairing.",
-          409
-        );
-      }
-
-      let disconnectResponse: Response;
-
-      try {
-        disconnectResponse = await workerRequest(
-          "/pairing/disconnect",
-          "POST",
-          {
-            preserveSession: true,
-          }
-        );
-      } catch {
-        return jsonError(
-          "Could not safely stop the previous pairing.",
-          502
-        );
-      }
-
-      if (!disconnectResponse.ok) {
-        return jsonError(
-          "The previous pairing could not be stopped. No new pairing was created.",
-          409
-        );
-      }
-    }
-
-    // 7. Create a new pairing request.
     pairingId = randomUUID();
 
     const now = new Date();
-    const nowIso = now.toISOString();
+    const expiresAt = new Date(now.getTime() + 120_000).toISOString();
 
-    const row: Record<string, unknown> = {
-      id: 1,
+    const pairingRow: Record<string, unknown> = {
       pairing_id: pairingId,
-      status: "starting",
+      bot_id: botId,
+      status: "queued",
       requested_method: method,
+      expires_at: expiresAt,
       qr_data: null,
       pairing_code: null,
       account_jid: null,
       error_message: null,
-      created_at: nowIso,
-      expires_at: new Date(
-        now.getTime() + 120_000
-      ).toISOString(),
-      updated_at: nowIso,
-      phone_ciphertext: null,
-      phone_iv: null,
-      phone_auth_tag: null,
     };
 
-    // Encrypt Pair Code phone number before database storage.
     if (method === "code") {
       const encrypted = encrypt(phone);
-
-      row.phone_ciphertext = encrypted.ciphertext;
-      row.phone_iv = encrypted.iv;
-      row.phone_auth_tag = encrypted.auth_tag;
+      pairingRow.phone_ciphertext = encrypted.ciphertext;
+      pairingRow.phone_iv = encrypted.iv;
+      pairingRow.phone_auth_tag = encrypted.auth_tag;
     }
 
-    const { error: saveError } = await supabase
-      .from("jarvis_pairing_state")
-      .upsert(row, { onConflict: "id" });
+    const { error: insertError } = await supabase
+      .from("jarvis_bot_pairing_requests")
+      .insert(pairingRow);
 
-    if (saveError) throw saveError;
-
-    // 8. Ask Railway Worker to start the new pairing.
-    let workerResponse: Response;
-
-    try {
-      workerResponse = await workerRequest(
-        "/pairing/start",
-        "POST",
-        {
-          pairingId,
-          method,
-        }
-      );
-    } catch {
-      await supabase
-        .from("jarvis_pairing_state")
-        .update({
-          status: "failed",
-          error_message: "Could not reach the Railway Worker.",
-          qr_data: null,
-          pairing_code: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", 1)
-        .eq("pairing_id", pairingId);
-
-      return jsonError(
-        "Could not reach the Railway Worker.",
-        502
-      );
+    if (insertError) {
+      throw new Error("Could not save the pairing request.");
     }
+
+    const { error: sessionUpdateError } = await supabase
+      .from("jarvis_bot_session_state")
+      .update({ status: "connecting" })
+      .eq("bot_id", botId)
+      .eq("session_id", sessionId)
+      .eq("status", "idle");
+
+    if (sessionUpdateError) {
+      throw new Error("Could not prepare the Bot session.");
+    }
+
+    const workerResponse = await workerRequest(
+      "/pairing/start",
+      "POST",
+      {
+        botId,
+        sessionId,
+        pairingId,
+        method,
+      }
+    );
 
     const workerResult = await workerResponse
       .json()
-      .catch(() => ({} as Record<string, unknown>));
+      .catch(() => ({}));
 
     if (!workerResponse.ok) {
-      const message =
-        typeof workerResult.error === "string"
-          ? workerResult.error
-          : `Worker returned HTTP ${workerResponse.status}.`;
-
       await supabase
-        .from("jarvis_pairing_state")
+        .from("jarvis_bot_pairing_requests")
         .update({
           status: "failed",
-          error_message: message.slice(0, 500),
-          qr_data: null,
-          pairing_code: null,
-          updated_at: new Date().toISOString(),
+          error_message:
+            typeof workerResult.error === "string"
+              ? workerResult.error.slice(0, 400)
+              : "Railway Worker rejected the pairing request.",
         })
-        .eq("id", 1)
+        .eq("bot_id", botId)
         .eq("pairing_id", pairingId);
 
+      await supabase
+        .from("jarvis_bot_session_state")
+        .update({ status: "error" })
+        .eq("bot_id", botId)
+        .eq("session_id", sessionId)
+        .eq("status", "connecting");
+
       return jsonError(
-        message,
+        typeof workerResult.error === "string"
+          ? workerResult.error
+          : "Railway Worker rejected the pairing request.",
         workerResponse.status === 409 ? 409 : 502
       );
     }
 
-    return NextResponse.json(
+    const response = NextResponse.json(
       {
         ok: true,
+        uid,
         pairingId,
         method,
-        message: "Pairing request accepted.",
+        status: "starting",
+        expiresAt,
       },
       {
         status: 202,
-        headers: {
-          "Cache-Control": "no-store",
-        },
+        headers: { "Cache-Control": "no-store" },
       }
     );
+
+    if (rawToken) {
+      setCapabilityCookie(response, rawToken);
+    }
+
+    return response;
   } catch (error) {
-    console.error("Pairing start error:", error);
+    console.error("Pairing start failed:", error);
 
     if (pairingId) {
       await supabase
-        .from("jarvis_pairing_state")
+        .from("jarvis_bot_pairing_requests")
         .update({
           status: "failed",
-          error_message: "Pairing request could not be completed.",
-          qr_data: null,
-          pairing_code: null,
-          updated_at: new Date().toISOString(),
+          error_message: "Pairing could not be started.",
         })
-        .eq("id", 1)
         .eq("pairing_id", pairingId);
     }
 
+    // Do not leave a half-created Bot behind if token creation failed.
+    if (createdBotId && !pairingId) {
+      await supabase
+        .from("jarvis_bot_instances")
+        .delete()
+        .eq("id", createdBotId);
+    }
+
     return jsonError(
-      "Pairing request could not be completed.",
+      error instanceof Error
+        ? error.message
+        : "Pairing could not be started.",
       500
     );
   }
