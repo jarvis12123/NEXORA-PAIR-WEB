@@ -1,225 +1,614 @@
 
-import { NextRequest, NextResponse } from "next/server";
+import {
+  NextRequest,
+  NextResponse
+} from "next/server";
+
 import { supabase } from "@/lib/supabase";
 import { env } from "@/lib/env";
-import { getCapabilityFromRequest } from "@/lib/capability";
+import {
+  getCapabilityFromRequest
+} from "@/lib/capability";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const revalidate = 0;
 
-const headers = {
-  "Cache-Control": "no-store, max-age=0",
-  "X-Content-Type-Options": "nosniff",
+type WorkerStatusResponse = {
+  success?: boolean;
+
+  worker?: {
+    status?: string;
+    active_mode?: string;
+    socket_active?: boolean;
+    active_sessions?: number;
+    starting_sessions?: number;
+    max_active_sessions?: number;
+    heartbeat_at?: string | null;
+  };
+
+  whatsapp?: {
+    session_status?: string;
+    account_jid?: string | null;
+    connected_at?: string | null;
+    last_saved_at?: string | null;
+    updated_at?: string | null;
+  };
 };
 
-function response(
+type PairingStatus =
+  | "idle"
+  | "worker_offline"
+  | "starting"
+  | "qr"
+  | "code"
+  | "connected"
+  | "disconnected"
+  | "expired"
+  | "failed"
+  | "logged_out"
+  | "error";
+
+const RESPONSE_HEADERS = {
+  "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+  "Pragma": "no-cache",
+  "Expires": "0",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer"
+};
+
+function jsonResponse(
   body: Record<string, unknown>,
   status = 200
-) {
-  return NextResponse.json(body, { status, headers });
+): NextResponse {
+  return NextResponse.json(
+    body,
+    {
+      status,
+      headers: RESPONSE_HEADERS
+    }
+  );
 }
 
-export async function GET(request: NextRequest) {
+function isValidDate(value: string | null | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+
+  return Number.isFinite(
+    new Date(value).getTime()
+  );
+}
+
+function isExpired(
+  expiresAt: string | null | undefined
+): boolean {
+  if (!expiresAt || !isValidDate(expiresAt)) {
+    return false;
+  }
+
+  return new Date(expiresAt).getTime() <= Date.now();
+}
+
+function isActivePairingStatus(
+  status: string | null | undefined
+): boolean {
+  return (
+    status === "queued" ||
+    status === "starting" ||
+    status === "qr" ||
+    status === "code"
+  );
+}
+
+function safeString(
+  value: unknown
+): string | null {
+  return (
+    typeof value === "string" &&
+    value.length > 0
+  )
+    ? value
+    : null;
+}
+
+async function fetchWorkerHealth(
+  workerBase: string
+): Promise<boolean> {
   try {
-    const capability = await getCapabilityFromRequest(request);
+    const result = await fetch(
+      `${workerBase}/health`,
+      {
+        method: "GET",
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000)
+      }
+    );
+
+    if (!result.ok) {
+      return false;
+    }
+
+    const data = await result.json();
+
+    return data?.success === true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchWorkerStatus(
+  workerBase: string,
+  botId: string,
+  sessionId: string
+): Promise<{
+  healthy: boolean;
+  data: WorkerStatusResponse | null;
+  pingMs: number | null;
+}> {
+  const startedAt = Date.now();
+
+  try {
+    const url =
+      `${workerBase}/status` +
+      `?botId=${encodeURIComponent(botId)}` +
+      `&sessionId=${encodeURIComponent(sessionId)}`;
+
+    const result = await fetch(
+      url,
+      {
+        method: "GET",
+        headers: {
+          Authorization:
+            `Bearer ${env("WORKER_API_TOKEN")}`
+        },
+        cache: "no-store",
+        signal: AbortSignal.timeout(7000)
+      }
+    );
+
+    const pingMs = Date.now() - startedAt;
+
+    if (!result.ok) {
+      return {
+        healthy: false,
+        data: null,
+        pingMs
+      };
+    }
+
+    const data =
+      await result.json() as WorkerStatusResponse;
+
+    if (data?.success !== true) {
+      return {
+        healthy: false,
+        data: null,
+        pingMs
+      };
+    }
+
+    return {
+      healthy: true,
+      data,
+      pingMs
+    };
+  } catch {
+    return {
+      healthy: false,
+      data: null,
+      pingMs: Date.now() - startedAt
+    };
+  }
+}
+
+export async function GET(
+  request: NextRequest
+): Promise<NextResponse> {
+  try {
+    // -----------------------------------------------
+    // 1. Verify capability ownership
+    // -----------------------------------------------
+
+    const capability =
+      await getCapabilityFromRequest(request);
 
     if (!capability) {
-      return response(
-        { ok: false, error: "Pairing access is required." },
+      return jsonResponse(
+        {
+          ok: false,
+          status: "unauthorized",
+          error: "Pairing access is required."
+        },
         401
       );
     }
 
     const botId = capability.botId;
 
-    const { data: bot, error: botError } = await supabase
+    // -----------------------------------------------
+    // 2. Verify Bot instance
+    // -----------------------------------------------
+
+    const {
+      data: bot,
+      error: botError
+    } = await supabase
       .from("jarvis_bot_instances")
       .select("id,uid,status")
       .eq("id", botId)
       .maybeSingle();
 
-    if (botError || !bot) {
-      return response(
-        { ok: false, error: "Bot was not found." },
+    if (botError) {
+      console.error(
+        "Bot status lookup failed:",
+        botError.message
+      );
+
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Could not verify the Bot."
+        },
+        503
+      );
+    }
+
+    if (!bot) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Bot was not found."
+        },
         404
       );
     }
 
-    const { data: session, error: sessionError } = await supabase
+    // -----------------------------------------------
+    // 3. Retrieve this Bot's session
+    // -----------------------------------------------
+
+    const {
+      data: session,
+      error: sessionError
+    } = await supabase
       .from("jarvis_bot_session_state")
       .select(
-        "session_id,status,account_jid,last_saved_at,connected_at"
+        [
+          "session_id",
+          "status",
+          "account_jid",
+          "connected_at",
+          "last_saved_at",
+          "updated_at"
+        ].join(",")
       )
       .eq("bot_id", botId)
       .maybeSingle();
 
-    if (sessionError || !session) {
-      return response(
-        { ok: false, error: "Bot session was not found." },
+    if (sessionError) {
+      console.error(
+        "Session status lookup failed:",
+        sessionError.message
+      );
+
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Could not retrieve the Bot session."
+        },
+        503
+      );
+    }
+
+    if (!session) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Bot session was not found."
+        },
         404
       );
     }
 
-    const { data: pairing, error: pairingError } = await supabase
+    // -----------------------------------------------
+    // 4. Retrieve latest pairing request
+    // -----------------------------------------------
+
+    const {
+      data: pairing,
+      error: pairingError
+    } = await supabase
       .from("jarvis_bot_pairing_requests")
       .select(
-        "pairing_id,status,requested_method,qr_data,pairing_code,account_jid,error_message,expires_at,updated_at"
+        [
+          "pairing_id",
+          "status",
+          "requested_method",
+          "qr_data",
+          "pairing_code",
+          "account_jid",
+          "error_message",
+          "expires_at",
+          "updated_at"
+        ].join(",")
       )
       .eq("bot_id", botId)
-      .order("created_at", { ascending: false })
+      .order(
+        "created_at",
+        {
+          ascending: false
+        }
+      )
       .limit(1)
       .maybeSingle();
 
     if (pairingError) {
-      throw new Error("Could not read the pairing request.");
+      console.error(
+        "Pairing request lookup failed:",
+        pairingError.message
+      );
+
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Could not retrieve the pairing request."
+        },
+        503
+      );
     }
 
-    const workerBase = env("WORKER_API_URL").replace(/\/+$/, "");
+    // -----------------------------------------------
+    // 5. Check Railway Worker
+    // -----------------------------------------------
 
-    let workerHealthy = false;
-    let workerStatus: any = null;
-    let workerPing: number | null = null;
+    const workerBase =
+      env("WORKER_API_URL").replace(/\/+$/, "");
 
     const healthStart = Date.now();
 
-    try {
-      const health = await fetch(`${workerBase}/health`, {
-        cache: "no-store",
-        signal: AbortSignal.timeout(5000),
-      });
+    const workerHealth = await fetchWorkerHealth(
+      workerBase
+    );
 
-      workerPing = Date.now() - healthStart;
-      workerHealthy = health.ok;
-    } catch {
-      workerHealthy = false;
-    }
+    const healthPingMs =
+      Date.now() - healthStart;
+
+    let workerHealthy = workerHealth;
+
+    let workerStatus:
+      WorkerStatusResponse | null = null;
+
+    let workerPingMs: number | null =
+      healthPingMs;
 
     if (workerHealthy) {
-      try {
-        const statusStart = Date.now();
+      const live = await fetchWorkerStatus(
+        workerBase,
+        botId,
+        session.session_id
+      );
 
-        const live = await fetch(
-          `${workerBase}/status?botId=${encodeURIComponent(botId)}&sessionId=${encodeURIComponent(session.session_id)}`,
-          {
-            headers: {
-              Authorization: `Bearer ${env("WORKER_API_TOKEN")}`,
-            },
-            cache: "no-store",
-            signal: AbortSignal.timeout(7000),
-          }
-        );
-
-        workerPing = Date.now() - statusStart;
-
-        if (live.ok) {
-          const result = await live.json();
-
-          if (result?.success === true) {
-            workerStatus = result;
-          } else {
-            workerHealthy = false;
-          }
-        } else {
-          workerHealthy = false;
-        }
-      } catch {
-        workerHealthy = false;
-      }
+      workerHealthy = live.healthy;
+      workerStatus = live.data;
+      workerPingMs = live.pingMs;
     }
 
-    const expiresAt = pairing?.expires_at
-      ? new Date(pairing.expires_at).getTime()
-      : null;
+    // -----------------------------------------------
+    // 6. Determine authoritative session status
+    // -----------------------------------------------
 
-    const expired =
-      expiresAt !== null &&
-      Number.isFinite(expiresAt) &&
-      expiresAt <= Date.now();
+    const databaseSessionStatus =
+      safeString(session.status) ?? "idle";
 
-    const workerSessionStatus =
-      workerStatus?.whatsapp?.session_status ?? null;
+    const liveSessionStatus =
+      safeString(
+        workerStatus?.whatsapp?.session_status
+      );
+
+    const effectiveSessionStatus =
+      databaseSessionStatus === "connected"
+        ? "connected"
+        : liveSessionStatus ?? databaseSessionStatus;
 
     const isConnected =
-      workerHealthy &&
-      workerSessionStatus === "connected";
+      effectiveSessionStatus === "connected";
 
-    let status = "idle";
+    // -----------------------------------------------
+    // 7. Determine pairing status
+    // -----------------------------------------------
+
+    const pairingExpired = isExpired(
+      pairing?.expires_at
+    );
+
+    let status: PairingStatus = "idle";
 
     if (isConnected) {
       status = "connected";
-    } else if (!workerHealthy) {
+    } else if (
+      workerHealthy &&
+      pairing &&
+      isActivePairingStatus(pairing.status)
+    ) {
+      if (pairingExpired) {
+        status = "expired";
+      } else if (
+        pairing.status === "queued"
+      ) {
+        status = "starting";
+      } else {
+        status = pairing.status as PairingStatus;
+      }
+    } else if (
+      !workerHealthy &&
+      (
+        databaseSessionStatus === "connecting" ||
+        isActivePairingStatus(pairing?.status)
+      )
+    ) {
       status = "worker_offline";
     } else if (
       pairing &&
-      ["queued", "starting", "qr", "code"].includes(pairing.status)
+      (
+        pairing.status === "expired" ||
+        pairingExpired
+      )
     ) {
-      status = expired ? "expired" : pairing.status;
+      status = "expired";
     } else if (
-      workerSessionStatus &&
-      workerSessionStatus !== "idle"
+      pairing?.status === "failed"
     ) {
-      status = workerSessionStatus;
+      status = "failed";
+    } else if (
+      effectiveSessionStatus === "logged_out"
+    ) {
+      status = "logged_out";
+    } else if (
+      effectiveSessionStatus === "error"
+    ) {
+      status = "error";
+    } else if (
+      effectiveSessionStatus === "disconnected" ||
+      pairing?.status === "disconnected"
+    ) {
+      status = "disconnected";
+    } else if (!workerHealthy) {
+      status = "worker_offline";
     } else {
-      status = session.status || pairing?.status || "idle";
+      status = "idle";
     }
 
-    const pairingStillActive =
-      !expired &&
-      ["starting", "qr", "code"].includes(status);
+    // -----------------------------------------------
+    // 8. Expose QR / Pair Code only while active
+    // -----------------------------------------------
+
+    const pairingCanDisplay =
+      workerHealthy &&
+      !isConnected &&
+      !pairingExpired &&
+      (
+        status === "qr" ||
+        status === "code"
+      );
 
     const qrData =
-      workerHealthy && pairingStillActive && status === "qr"
-        ? pairing?.qr_data ?? null
+      pairingCanDisplay &&
+      status === "qr"
+        ? safeString(pairing?.qr_data)
         : null;
 
     const pairingCode =
-      workerHealthy && pairingStillActive && status === "code"
-        ? pairing?.pairing_code ?? null
+      pairingCanDisplay &&
+      status === "code"
+        ? safeString(pairing?.pairing_code)
         : null;
 
+    // -----------------------------------------------
+    // 9. Reveal WhatsApp account details only
+    //    after successful connection
+    // -----------------------------------------------
+
     const accountJid = isConnected
-      ? workerStatus?.whatsapp?.account_jid ??
-        session.account_jid ??
-        pairing?.account_jid ??
-        null
+      ? (
+          safeString(
+            workerStatus?.whatsapp?.account_jid
+          ) ??
+          safeString(session.account_jid) ??
+          safeString(pairing?.account_jid)
+        )
       : null;
 
-    return response({
+    const connectedAt = isConnected
+      ? (
+          safeString(
+            workerStatus?.whatsapp?.connected_at
+          ) ??
+          safeString(session.connected_at)
+        )
+      : null;
+
+    const lastSavedAt =
+      safeString(
+        workerStatus?.whatsapp?.last_saved_at
+      ) ??
+      safeString(session.last_saved_at);
+
+    // -----------------------------------------------
+    // 10. Return safe status response
+    // -----------------------------------------------
+
+    return jsonResponse({
       ok: true,
+
       uid: bot.uid,
       bot_status: bot.status,
+
+      session_id: session.session_id,
+      session_status: effectiveSessionStatus,
+
       status,
-      pairing_id: pairing?.pairing_id ?? null,
-      requested_method: pairing?.requested_method ?? null,
+
+      pairing_id:
+        pairing?.pairing_id ?? null,
+
+      requested_method:
+        pairing?.requested_method ?? null,
+
       qr_data: qrData,
       pairing_code: pairingCode,
+
       account_jid: accountJid,
-      session_status: workerSessionStatus ?? session.status,
-      connected_at: isConnected
-        ? workerStatus?.whatsapp?.connected_at ??
-          session.connected_at ??
-          null
-        : null,
-      last_saved_at:
-        workerStatus?.whatsapp?.last_saved_at ??
-        session.last_saved_at ??
-        null,
-      error_message: pairing?.error_message ?? null,
-      expires_at: pairing?.expires_at ?? null,
+
+      connected_at: connectedAt,
+      last_saved_at: lastSavedAt,
+
+      error_message:
+        status === "failed" || status === "error"
+          ? safeString(pairing?.error_message)
+          : null,
+
+      expires_at:
+        pairing?.expires_at ?? null,
+
       worker_healthy: workerHealthy,
-      worker_ping_ms: workerPing,
-      worker_mode: workerStatus?.worker?.active_mode ?? null,
+
+      worker_ping_ms: workerPingMs,
+
+      worker_mode:
+        workerStatus?.worker?.active_mode ?? null,
+
+      worker_socket_active:
+        workerStatus?.worker?.socket_active ?? false,
+
+      worker_active_sessions:
+        workerStatus?.worker?.active_sessions ?? 0,
+
+      worker_max_active_sessions:
+        workerStatus?.worker?.max_active_sessions ?? 5,
+
       worker_heartbeat_at:
         workerStatus?.worker?.heartbeat_at ?? null,
-    });
-  } catch (error) {
-    console.error("Pairing status error:", error);
 
-    return response(
+      updated_at:
+        session.updated_at ?? null,
+
+      server_time: new Date().toISOString()
+    });
+
+  } catch (error) {
+    console.error(
+      "Pairing status error:",
+      error instanceof Error
+        ? error.message
+        : "Unknown error"
+    );
+
+    return jsonResponse(
       {
         ok: false,
         status: "error",
-        error: "Could not load pairing status.",
+        error: "Could not load pairing status."
       },
       500
     );
