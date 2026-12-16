@@ -1,7 +1,26 @@
-const required = ["SUPABASE_URL","SUPABASE_SERVICE_ROLE_KEY","SESSION_SECRET","WORKER_API_URL","WORKER_API_TOKEN","SITE_USER","SITE_PASSWORD"] as const;
-export function env(name: typeof required[number]) {
+
+const required = [
+  "SUPABASE_URL",
+  "SUPABASE_SERVICE_ROLE_KEY",
+  "SESSION_SECRET",
+  "WORKER_API_URL",
+  "WORKER_API_TOKEN",
+] as const;
+
+type EnvName = (typeof required)[number];
+
+export function env(name: EnvName): string {
   const value = process.env[name];
-  if (!value) throw new Error(`Missing server environment variable: ${name}`);
-  return value;
+
+  if (!value || !value.trim()) {
+    throw new Error(`Missing server environment variable: ${name}`);
+  }
+
+  return value.trim();
 }
-export function assertEnv() { required.forEach(env); }
+
+export function assertEnv(): void {
+  for (const name of required) {
+    env(name);
+  }
+}
