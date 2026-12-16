@@ -1,12 +1,20 @@
+
 import { NextRequest, NextResponse } from "next/server";
-import { authCookieName, verifyLoginToken } from "./lib/auth";
-export async function middleware(req:NextRequest) {
- const path=req.nextUrl.pathname;
- if(path==="/login"||path==="/api/auth/login")return NextResponse.next();
- if(!await verifyLoginToken(req.cookies.get(authCookieName)?.value)){
-  if(path.startsWith("/api/"))return NextResponse.json({error:"Unauthorized"},{status:401});
-  return NextResponse.redirect(new URL("/login",req.url));
- }
- const res=NextResponse.next();res.headers.set("Cache-Control","no-store, max-age=0");res.headers.set("X-Content-Type-Options","nosniff");res.headers.set("Referrer-Policy","no-referrer");return res;
+
+export function middleware(_request: NextRequest) {
+  const response = NextResponse.next();
+
+  response.headers.set("Cache-Control", "no-store, max-age=0");
+  response.headers.set("Pragma", "no-cache");
+  response.headers.set("X-Content-Type-Options", "nosniff");
+  response.headers.set("Referrer-Policy", "no-referrer");
+  response.headers.set("X-Frame-Options", "DENY");
+
+  return response;
 }
-export const config={matcher:["/((?!_next/static|_next/image|favicon.ico).*)"]};
+
+export const config = {
+  matcher: [
+    "/((?!_next/static|_next/image|favicon.ico).*)",
+  ],
+};
