@@ -27,8 +27,17 @@ export default function AccountGate() {
   useEffect(() => {
     const supabase = createSupabaseBrowserClient();
 
-    void supabase.auth.getUser().then(({ data, error }) => {
-      setAuthenticated(Boolean(data.user) && !error);
+    const userCheck = supabase.auth.getUser();
+
+    void userCheck.then(
+      (result: Awaited<typeof userCheck>) => {
+        setAuthenticated(
+          Boolean(result.data.user) && !result.error
+        );
+        setChecking(false);
+      }
+    ).catch(() => {
+      setAuthenticated(false);
       setChecking(false);
     });
 
@@ -110,8 +119,6 @@ export default function AccountGate() {
     setNotice("");
 
     try {
-      // First revoke the GitHub web session
-      // and clear server-side session cookies.
       const response = await fetch("/api/account/logout", {
         method: "POST",
         credentials: "same-origin",
@@ -131,8 +138,6 @@ export default function AccountGate() {
         );
       }
 
-      // Sign out Website Auth after server-side
-      // GitHub session revocation succeeds.
       const supabase = createSupabaseBrowserClient();
 
       const { error } = await supabase.auth.signOut();
