@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 import { createHash, randomUUID } from "node:crypto";
 
@@ -11,14 +12,19 @@ import {
   setCapabilityCookie,
 } from "@/lib/capability";
 
-import {
-  getGitHubIdentity,
-} from "@/lib/pair-auth";
+import { getGitHubIdentity } from "@/lib/pair-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 type PairMethod = "qr" | "code";
+
+const ACTIVE_BOT_STATUSES = [
+  "pairing_pending",
+  "pairing",
+  "session_saved",
+  "running",
+] as const;
 
 function response(
   body: Record<string, unknown>,
@@ -111,7 +117,8 @@ async function workerRequest(
 }
 
 async function createBotForGitHubIdentity(
-  identityId: string
+  identityId: string,
+  websiteUserId: string
 ) {
   const botId = randomUUID();
   const sessionId = randomUUID();
@@ -120,11 +127,12 @@ async function createBotForGitHubIdentity(
     .from("jarvis_bot_instances")
     .insert({
       id: botId,
+      owner_user_id: websiteUserId,
       github_identity_id: identityId,
       bot_name: "J.A.R.V.I.S.",
       status: "pairing_pending",
     })
-    .select("id,uid,status")
+    .select("id,uid,status,owner_user_id,github_identity_id")
     .single();
 
   if (botError || !bot) {
@@ -150,12 +158,44 @@ async function createBotForGitHubIdentity(
       .from("jarvis_bot_instances")
       .delete()
       .eq("id", botId)
+      .eq("owner_user_id", websiteUserId)
       .eq("github_identity_id", identityId);
 
     throw new Error("Could not initialize your Bot session.");
   }
 
   return { bot, sessionId };
+}
+
+async function findExistingOwnedBot(
+  websiteUserId: string,
+  identityId: string
+) {
+  const { data, error } = await supabase
+    .from("jarvis_bot_instances")
+    .select("id,uid,status,owner_user_id,github_identity_id")
+    .eq("owner_user_id", websiteUserId)
+    .in("status", [...ACTIVE_BOT_STATUSES])
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    console.error("Existing Bot lookup failed:", error.message);
+    throw new Error("Could not verify your existing Bot.");
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  if (data.github_identity_id !== identityId) {
+    throw new Error(
+      "An active Bot is already linked to another GitHub identity. Disconnect or resolve that Bot before using a different identity."
+    );
+  }
+
+  return data;
 }
 
 export async function POST(request: NextRequest) {
@@ -165,7 +205,7 @@ export async function POST(request: NextRequest) {
   let dispatchAttempted = false;
 
   try {
-    // 1. Verify same-origin request.
+    // 1. Same-origin protection.
     if (!validOrigin(request)) {
       return response(
         { ok: false, error: "Invalid request origin." },
@@ -173,21 +213,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 2. Require a valid GitHub login.
+    // 2. Require authenticated Website + linked GitHub identity.
     const identity = await getGitHubIdentity(request);
 
     if (!identity) {
       return response(
         {
           ok: false,
-          error: "Please sign in with GitHub before pairing.",
+          error: "Please sign in to your Website account and connect GitHub.",
           code: "GITHUB_LOGIN_REQUIRED",
         },
         401
       );
     }
 
-    // 3. Apply IP and identity rate limits.
+    // 3. Rate limits: IP and Website account.
     if (
       !(await consumeRateLimit(
         request,
@@ -205,7 +245,7 @@ export async function POST(request: NextRequest) {
     if (
       !(await consumeRateLimit(
         request,
-        `pair-start-user-${identity.githubUserId}`,
+        `pair-start-user-${identity.websiteUserId}`,
         5,
         300
       ))
@@ -224,6 +264,13 @@ export async function POST(request: NextRequest) {
     } catch {
       return response(
         { ok: false, error: "Invalid JSON request." },
+        400
+      );
+    }
+
+    if (!body || typeof body !== "object") {
+      return response(
+        { ok: false, error: "Invalid request body." },
         400
       );
     }
@@ -255,7 +302,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 5. Verify any existing pairing capability.
+    // 5. Resolve Bot through capability or Website ownership.
     const capability =
       await getCapabilityFromRequest(request);
 
@@ -267,7 +314,9 @@ export async function POST(request: NextRequest) {
 
       const { data: bot, error: botError } = await supabase
         .from("jarvis_bot_instances")
-        .select("id,uid,status,github_identity_id")
+        .select(
+          "id,uid,status,github_identity_id,owner_user_id"
+        )
         .eq("id", botId)
         .maybeSingle();
 
@@ -278,12 +327,15 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // Never allow a capability belonging to another GitHub user.
-      if (bot.github_identity_id !== identity.ownerUserId) {
+      // Both ownership dimensions must match.
+      if (
+        bot.github_identity_id !== identity.ownerUserId ||
+        bot.owner_user_id !== identity.websiteUserId
+      ) {
         return response(
           {
             ok: false,
-            error: "This Bot belongs to another GitHub account.",
+            error: "This Bot does not belong to your Website account.",
           },
           403
         );
@@ -330,14 +382,51 @@ export async function POST(request: NextRequest) {
         );
       }
     } else {
-      // A new Bot can only be created for the logged-in identity.
-      const created = await createBotForGitHubIdentity(
+      // Reuse an existing Bot only when both owners match.
+      const existingBot = await findExistingOwnedBot(
+        identity.websiteUserId,
         identity.ownerUserId
       );
 
-      botId = created.bot.id;
-      sessionId = created.sessionId;
-      uid = created.bot.uid;
+      if (existingBot) {
+        botId = existingBot.id;
+        uid = existingBot.uid;
+
+        const { data: session, error: sessionError } =
+          await supabase
+            .from("jarvis_bot_session_state")
+            .select("session_id,status")
+            .eq("bot_id", botId)
+            .maybeSingle();
+
+        if (sessionError || !session) {
+          return response(
+            { ok: false, error: "Your Bot session was not found." },
+            404
+          );
+        }
+
+        if (session.status === "connected") {
+          return response(
+            {
+              ok: false,
+              error: "This WhatsApp session is already connected.",
+            },
+            409
+          );
+        }
+
+        sessionId = session.session_id;
+      } else {
+        const created = await createBotForGitHubIdentity(
+          identity.ownerUserId,
+          identity.websiteUserId
+        );
+
+        botId = created.bot.id;
+        sessionId = created.sessionId;
+        uid = created.bot.uid;
+      }
 
       rawToken = await saveCapabilityToken(botId);
     }
@@ -348,6 +437,7 @@ export async function POST(request: NextRequest) {
         .from("jarvis_bot_pairing_requests")
         .select("pairing_id,status,expires_at")
         .eq("bot_id", botId)
+        .eq("owner_user_id", identity.websiteUserId)
         .in("status", ["queued", "starting", "qr", "code"])
         .order("created_at", { ascending: false })
         .limit(1)
@@ -371,7 +461,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 7. Confirm Worker health.
+    // 7. Confirm Railway Worker health.
     const workerBase = env("WORKER_API_URL").replace(/\/+$/, "");
 
     const health = await fetch(`${workerBase}/health`, {
@@ -425,7 +515,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 9. Create pairing request.
+    // 9. Save pairing request with both ownership IDs.
     pairingId = randomUUID();
 
     const expiresAt = new Date(
@@ -435,6 +525,7 @@ export async function POST(request: NextRequest) {
     const pairingRow: Record<string, unknown> = {
       pairing_id: pairingId,
       bot_id: botId,
+      owner_user_id: identity.websiteUserId,
       github_identity_id: identity.ownerUserId,
       status: "queued",
       requested_method: method,
@@ -513,6 +604,7 @@ export async function POST(request: NextRequest) {
         })
         .eq("bot_id", botId)
         .eq("pairing_id", pairingId)
+        .eq("owner_user_id", identity.websiteUserId)
         .eq("status", "queued");
 
       return response(
@@ -557,15 +649,17 @@ export async function POST(request: NextRequest) {
         .eq("status", "queued");
     }
 
+    const message =
+      error instanceof Error
+        ? error.message
+        : "Pairing could not be started.";
+
     return response(
       {
         ok: false,
-        error:
-          error instanceof Error
-            ? error.message
-            : "Pairing could not be started.",
+        error: message,
       },
-      500,
+      message.includes("another GitHub identity") ? 409 : 500,
       rawToken
     );
   }
