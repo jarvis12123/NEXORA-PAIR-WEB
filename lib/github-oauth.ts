@@ -1,3 +1,4 @@
+
 import "server-only";
 
 import {
@@ -8,22 +9,38 @@ import {
 
 import { env } from "@/lib/env";
 import { supabase } from "@/lib/supabase";
+import { encrypt, decrypt } from "@/lib/crypto";
 
-export const GITHUB_SESSION_COOKIE =
-  "nexora_github_session";
-
-export const GITHUB_STATE_COOKIE =
-  "nexora_github_state";
-
-export const GITHUB_VERIFIER_COOKIE =
-  "nexora_github_verifier";
+export const GITHUB_SESSION_COOKIE = "nexora_github_session";
+export const GITHUB_STATE_COOKIE = "nexora_github_state";
+export const GITHUB_VERIFIER_COOKIE = "nexora_github_verifier";
 
 const SESSION_SECONDS = 60 * 60 * 24 * 7;
+const API_VERSION = "2022-11-28";
+
+type GitHubUser = {
+  id: number;
+  login: string;
+};
+
+type OAuthTokenResponse = {
+  access_token?: string;
+  refresh_token?: string;
+  expires_in?: number;
+  refresh_token_expires_in?: number;
+  error?: string;
+};
+
+export type GitHubOAuthResult = {
+  githubUser: GitHubUser;
+  accessToken: string;
+  refreshToken: string | null;
+  accessTokenExpiresAt: string | null;
+  refreshTokenExpiresAt: string | null;
+};
 
 function sha256(value: string): string {
-  return createHash("sha256")
-    .update(value, "utf8")
-    .digest("hex");
+  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -36,6 +53,18 @@ function safeEqual(a: string, b: string): boolean {
   );
 }
 
+function expiryFromSeconds(value: unknown): string | null {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value <= 0
+  ) {
+    return null;
+  }
+
+  return new Date(Date.now() + value * 1000).toISOString();
+}
+
 export function createOAuthState(): string {
   return randomBytes(32).toString("base64url");
 }
@@ -44,9 +73,7 @@ export function createCodeVerifier(): string {
   return randomBytes(32).toString("base64url");
 }
 
-export function createCodeChallenge(
-  verifier: string
-): string {
+export function createCodeChallenge(verifier: string): string {
   return createHash("sha256")
     .update(verifier)
     .digest("base64url");
@@ -74,36 +101,19 @@ export function githubAuthorizationUrl(
     "https://github.com/login/oauth/authorize"
   );
 
-  url.searchParams.set(
-    "client_id",
-    env("GITHUB_CLIENT_ID")
-  );
-
-  url.searchParams.set(
-    "redirect_uri",
-    env("GITHUB_CALLBACK_URL")
-  );
-
+  url.searchParams.set("client_id", env("GITHUB_CLIENT_ID"));
+  url.searchParams.set("redirect_uri", env("GITHUB_CALLBACK_URL"));
   url.searchParams.set("scope", "read:user");
   url.searchParams.set("state", state);
   url.searchParams.set("code_challenge", challenge);
-  url.searchParams.set(
-    "code_challenge_method",
-    "S256"
-  );
+  url.searchParams.set("code_challenge_method", "S256");
 
   return url.toString();
 }
 
-type GitHubUser = {
-  id: number;
-  login: string;
-};
-
-export async function exchangeGitHubCode(
-  code: string,
-  verifier: string
-): Promise<GitHubUser> {
+async function exchangeTokenRequest(
+  body: Record<string, string>
+): Promise<OAuthTokenResponse> {
   const response = await fetch(
     "https://github.com/login/oauth/access_token",
     {
@@ -115,9 +125,7 @@ export async function exchangeGitHubCode(
       body: JSON.stringify({
         client_id: env("GITHUB_CLIENT_ID"),
         client_secret: env("GITHUB_CLIENT_SECRET"),
-        code,
-        redirect_uri: env("GITHUB_CALLBACK_URL"),
-        code_verifier: verifier,
+        ...body,
       }),
       cache: "no-store",
       signal: AbortSignal.timeout(12000),
@@ -128,29 +136,35 @@ export async function exchangeGitHubCode(
     throw new Error("GitHub token exchange failed.");
   }
 
-  const tokenResult = await response.json();
+  const result = (await response.json()) as OAuthTokenResponse;
 
-  if (
-    typeof tokenResult.access_token !== "string" ||
-    tokenResult.error
-  ) {
+  if (result.error || typeof result.access_token !== "string") {
     throw new Error("GitHub authorization was rejected.");
   }
 
-  const userResponse = await fetch(
-    "https://api.github.com/user",
-    {
-      headers: {
-        Authorization:
-          `Bearer ${tokenResult.access_token}`,
-        Accept: "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "NEXORA-JARVIS",
-      },
-      cache: "no-store",
-      signal: AbortSignal.timeout(12000),
-    }
-  );
+  return result;
+}
+
+export async function exchangeGitHubCode(
+  code: string,
+  verifier: string
+): Promise<GitHubOAuthResult> {
+  const tokenResult = await exchangeTokenRequest({
+    code,
+    redirect_uri: env("GITHUB_CALLBACK_URL"),
+    code_verifier: verifier,
+  });
+
+  const userResponse = await fetch("https://api.github.com/user", {
+    headers: {
+      Authorization: `Bearer ${tokenResult.access_token}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": API_VERSION,
+      "User-Agent": "NEXORA-JARVIS",
+    },
+    cache: "no-store",
+    signal: AbortSignal.timeout(12000),
+  });
 
   if (!userResponse.ok) {
     throw new Error("Could not verify GitHub identity.");
@@ -167,33 +181,46 @@ export async function exchangeGitHubCode(
     throw new Error("Invalid GitHub user identity.");
   }
 
-  // The access token is deliberately not persisted.
   return {
-    id: user.id,
-    login: user.login,
+    githubUser: {
+      id: user.id,
+      login: user.login,
+    },
+    accessToken: tokenResult.access_token,
+    refreshToken: tokenResult.refresh_token ?? null,
+    accessTokenExpiresAt: expiryFromSeconds(tokenResult.expires_in),
+    refreshTokenExpiresAt: expiryFromSeconds(
+      tokenResult.refresh_token_expires_in
+    ),
   };
 }
 
 export async function createWebSession(
-  githubUser: GitHubUser
+  oauth: GitHubOAuthResult
 ): Promise<string> {
-  const { data: owner, error: ownerError } =
-    await supabase
-      .from("jarvis_github_users")
-      .upsert(
-        {
-          github_user_id: githubUser.id,
-          github_login: githubUser.login,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "github_user_id" }
-      )
-      .select("id")
-      .single();
+  const { githubUser } = oauth;
+
+  const { data: owner, error: ownerError } = await supabase
+    .from("jarvis_github_users")
+    .upsert(
+      {
+        github_user_id: githubUser.id,
+        github_login: githubUser.login,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: "github_user_id" }
+    )
+    .select("id")
+    .single();
 
   if (ownerError || !owner) {
     throw new Error("Could not save GitHub identity.");
   }
+
+  const access = encrypt(oauth.accessToken);
+  const refresh = oauth.refreshToken
+    ? encrypt(oauth.refreshToken)
+    : null;
 
   const rawToken = randomBytes(32).toString("base64url");
   const expiresAt = new Date(
@@ -206,6 +233,18 @@ export async function createWebSession(
       owner_user_id: owner.id,
       token_hash: sha256(rawToken),
       expires_at: expiresAt,
+
+      access_token_ciphertext: access.ciphertext,
+      access_token_iv: access.iv,
+      access_token_auth_tag: access.auth_tag,
+      access_token_expires_at: oauth.accessTokenExpiresAt,
+
+      refresh_token_ciphertext: refresh?.ciphertext ?? null,
+      refresh_token_iv: refresh?.iv ?? null,
+      refresh_token_auth_tag: refresh?.auth_tag ?? null,
+      refresh_token_expires_at: oauth.refreshTokenExpiresAt,
+
+      token_updated_at: new Date().toISOString(),
     });
 
   if (sessionError) {
@@ -222,17 +261,13 @@ export async function getGitHubWebSession(
   githubUserId: number;
   githubLogin: string;
 } | null> {
-  if (
-    !rawToken ||
-    !/^[A-Za-z0-9_-]{43}$/.test(rawToken)
-  ) {
+  if (!rawToken || !/^[A-Za-z0-9_-]{43}$/.test(rawToken)) {
     return null;
   }
 
   const { data: session, error } = await supabase
     .from("jarvis_github_web_sessions")
     .select(`
-      id,
       owner_user_id,
       expires_at,
       jarvis_github_users!inner (
@@ -245,13 +280,9 @@ export async function getGitHubWebSession(
     .gt("expires_at", new Date().toISOString())
     .maybeSingle();
 
-  if (error || !session) {
-    return null;
-  }
+  if (error || !session) return null;
 
-  const owner = Array.isArray(
-    session.jarvis_github_users
-  )
+  const owner = Array.isArray(session.jarvis_github_users)
     ? session.jarvis_github_users[0]
     : session.jarvis_github_users;
 
@@ -264,13 +295,130 @@ export async function getGitHubWebSession(
   };
 }
 
+async function refreshAccessToken(
+  sessionId: string,
+  refreshToken: string
+): Promise<string> {
+  const result = await exchangeTokenRequest({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+  });
+
+  const access = encrypt(result.access_token!);
+  const refresh = result.refresh_token
+    ? encrypt(result.refresh_token)
+    : null;
+
+  const update: Record<string, unknown> = {
+    access_token_ciphertext: access.ciphertext,
+    access_token_iv: access.iv,
+    access_token_auth_tag: access.auth_tag,
+    access_token_expires_at: expiryFromSeconds(result.expires_in),
+    token_updated_at: new Date().toISOString(),
+  };
+
+  if (refresh) {
+    update.refresh_token_ciphertext = refresh.ciphertext;
+    update.refresh_token_iv = refresh.iv;
+    update.refresh_token_auth_tag = refresh.auth_tag;
+    update.refresh_token_expires_at = expiryFromSeconds(
+      result.refresh_token_expires_in
+    );
+  }
+
+  const { error } = await supabase
+    .from("jarvis_github_web_sessions")
+    .update(update)
+    .eq("id", sessionId)
+    .is("revoked_at", null);
+
+  if (error) {
+    throw new Error("Could not update GitHub access token.");
+  }
+
+  return result.access_token!;
+}
+
+export async function getGitHubAccessToken(
+  rawToken: string | undefined
+): Promise<string | null> {
+  if (!rawToken || !/^[A-Za-z0-9_-]{43}$/.test(rawToken)) {
+    return null;
+  }
+
+  const { data: session, error } = await supabase
+    .from("jarvis_github_web_sessions")
+    .select(`
+      id,
+      access_token_ciphertext,
+      access_token_iv,
+      access_token_auth_tag,
+      access_token_expires_at,
+      refresh_token_ciphertext,
+      refresh_token_iv,
+      refresh_token_auth_tag,
+      refresh_token_expires_at
+    `)
+    .eq("token_hash", sha256(rawToken))
+    .is("revoked_at", null)
+    .gt("expires_at", new Date().toISOString())
+    .maybeSingle();
+
+  if (error || !session) return null;
+
+  if (
+    !session.access_token_ciphertext ||
+    !session.access_token_iv ||
+    !session.access_token_auth_tag
+  ) {
+    return null;
+  }
+
+  const expiresAt = session.access_token_expires_at
+    ? new Date(session.access_token_expires_at).getTime()
+    : null;
+
+  const needsRefresh =
+    expiresAt !== null &&
+    expiresAt <= Date.now() + 2 * 60 * 1000;
+
+  if (needsRefresh) {
+    if (
+      !session.refresh_token_ciphertext ||
+      !session.refresh_token_iv ||
+      !session.refresh_token_auth_tag
+    ) {
+      throw new Error("GitHub access token expired. Please sign in again.");
+    }
+
+    const refreshExpiresAt = session.refresh_token_expires_at
+      ? new Date(session.refresh_token_expires_at).getTime()
+      : null;
+
+    if (refreshExpiresAt !== null && refreshExpiresAt <= Date.now()) {
+      throw new Error("GitHub refresh token expired. Please sign in again.");
+    }
+
+    const refreshToken = decrypt({
+      ciphertext: session.refresh_token_ciphertext,
+      iv: session.refresh_token_iv,
+      auth_tag: session.refresh_token_auth_tag,
+    });
+
+    return refreshAccessToken(session.id, refreshToken);
+  }
+
+  return decrypt({
+    ciphertext: session.access_token_ciphertext,
+    iv: session.access_token_iv,
+    auth_tag: session.access_token_auth_tag,
+  });
+}
+
 export async function revokeGitHubWebSession(
   rawToken: string | undefined
 ): Promise<void> {
-  if (
-    !rawToken ||
-    !/^[A-Za-z0-9_-]{43}$/.test(rawToken)
-  ) {
+  if (!rawToken || !/^[A-Za-z0-9_-]{43}$/.test(rawToken)) {
     return;
   }
 
@@ -278,10 +426,20 @@ export async function revokeGitHubWebSession(
     .from("jarvis_github_web_sessions")
     .update({
       revoked_at: new Date().toISOString(),
+
+      access_token_ciphertext: null,
+      access_token_iv: null,
+      access_token_auth_tag: null,
+      access_token_expires_at: null,
+
+      refresh_token_ciphertext: null,
+      refresh_token_iv: null,
+      refresh_token_auth_tag: null,
+      refresh_token_expires_at: null,
+      token_updated_at: new Date().toISOString(),
     })
     .eq("token_hash", sha256(rawToken))
     .is("revoked_at", null);
 }
 
-export const GITHUB_SESSION_MAX_AGE =
-  SESSION_SECONDS;
+export const GITHUB_SESSION_MAX_AGE = SESSION_SECONDS;
