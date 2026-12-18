@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useEffect, useState } from "react";
@@ -9,6 +10,7 @@ import type {
 
 import { createSupabaseBrowserClient } from "@/lib/supabase-browser";
 import PairConsole from "@/components/PairConsole";
+import GitHubAppInstall from "@/components/GitHubAppInstall";
 
 import {
   LockKeyhole,
@@ -219,6 +221,10 @@ export default function AccountGate() {
           </div>
         )}
 
+        {/* GitHub App installation and authorization */}
+        <GitHubAppInstall />
+
+        {/* Existing WhatsApp pairing console */}
         <PairConsole />
       </>
     );
