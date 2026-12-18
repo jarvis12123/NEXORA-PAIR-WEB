@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 
 import { supabase } from "@/lib/supabase";
@@ -50,11 +51,12 @@ export async function POST(request: NextRequest) {
 
     const botId = context.botId;
 
-    // 3. Verify Bot ownership again at database query.
+    // 3. Verify both Website User ownership and GitHub identity.
     const { data: bot, error: botError } = await supabase
       .from("jarvis_bot_instances")
       .select("id")
       .eq("id", botId)
+      .eq("owner_user_id", context.identity.websiteUserId)
       .eq("github_identity_id", context.identity.ownerUserId)
       .maybeSingle();
 
