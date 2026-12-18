@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 
 import {
@@ -30,8 +31,7 @@ function clearOAuthCookies(response: NextResponse) {
 
 export async function GET(request: NextRequest) {
   const code = request.nextUrl.searchParams.get("code");
-  const receivedState =
-    request.nextUrl.searchParams.get("state");
+  const receivedState = request.nextUrl.searchParams.get("state");
 
   const expectedState =
     request.cookies.get(GITHUB_STATE_COOKIE)?.value;
@@ -55,14 +55,8 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const githubUser = await exchangeGitHubCode(
-      code,
-      verifier
-    );
-
-    const sessionToken = await createWebSession(
-      githubUser
-    );
+    const oauth = await exchangeGitHubCode(code, verifier);
+    const sessionToken = await createWebSession(oauth);
 
     const response = NextResponse.redirect(
       new URL("/?github_login=success", request.url)
@@ -77,7 +71,6 @@ export async function GET(request: NextRequest) {
     });
 
     clearOAuthCookies(response);
-
     return response;
   } catch (error) {
     console.error(
