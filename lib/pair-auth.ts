@@ -8,12 +8,12 @@ import {
   getGitHubWebSession,
 } from "@/lib/github-oauth";
 
-import {
-  getCapabilityFromRequest,
-} from "@/lib/capability";
+import { getCapabilityFromRequest } from "@/lib/capability";
+import { getWebsiteUser } from "@/lib/website-auth";
 
 export type GitHubIdentity = {
   ownerUserId: string;
+  websiteUserId: string;
   githubUserId: number;
   githubLogin: string;
 };
@@ -26,6 +26,12 @@ export type OwnedBotContext = {
 export async function getGitHubIdentity(
   request: NextRequest
 ): Promise<GitHubIdentity | null> {
+  const websiteUser = await getWebsiteUser();
+
+  if (!websiteUser) {
+    return null;
+  }
+
   const token = request.cookies.get(
     GITHUB_SESSION_COOKIE
   )?.value;
@@ -34,7 +40,31 @@ export async function getGitHubIdentity(
     return null;
   }
 
-  return getGitHubWebSession(token);
+  const session = await getGitHubWebSession(token);
+
+  if (!session) {
+    return null;
+  }
+
+  const { data: linkedIdentity, error } = await supabase
+    .from("jarvis_github_users")
+    .select("website_user_id,is_active")
+    .eq("id", session.ownerUserId)
+    .maybeSingle();
+
+  if (
+    error ||
+    !linkedIdentity ||
+    linkedIdentity.website_user_id !== websiteUser.id ||
+    linkedIdentity.is_active !== true
+  ) {
+    return null;
+  }
+
+  return {
+    ...session,
+    websiteUserId: websiteUser.id,
+  };
 }
 
 export async function getOwnedBotContext(
@@ -57,6 +87,7 @@ export async function getOwnedBotContext(
     .from("jarvis_bot_instances")
     .select("id")
     .eq("id", capability.botId)
+    .eq("owner_user_id", identity.websiteUserId)
     .eq("github_identity_id", identity.ownerUserId)
     .maybeSingle();
 
