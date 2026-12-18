@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
@@ -62,7 +61,9 @@ export default function PairConsole() {
   const [notice, setNotice] = useState("");
   const [checking, setChecking] = useState(true);
 
-  const connected = data?.status === "connected";
+  const connected =
+    data?.status === "connected" ||
+    data?.session_status === "connected";
 
   const active = ["starting", "qr", "code"].includes(
     data?.status ?? ""
@@ -139,6 +140,8 @@ export default function PairConsole() {
     window.location.assign("/api/auth/github");
   }
 
+  // GitHub logout only.
+  // WhatsApp saved session is not deleted by this function.
   async function logout() {
     setBusy(true);
     setError("");
@@ -160,12 +163,83 @@ export default function PairConsole() {
 
       setAuth({ authenticated: false });
       setData(null);
-      setNotice("GitHub account disconnected from this browser.");
+
+      setNotice(
+        "GitHub account disconnected from this browser. WhatsApp session was not deleted."
+      );
     } catch (cause) {
       setError(
         cause instanceof Error
           ? cause.message
           : "Logout failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // WhatsApp saved-session logout.
+  async function logoutWhatsAppSession() {
+    if (!data?.session_id) {
+      setError("No WhatsApp session is available to remove.");
+      return;
+    }
+
+    const confirmed = window.confirm(
+      "Forget this saved WhatsApp session? You will need to pair WhatsApp again to reconnect."
+    );
+
+    if (!confirmed) return;
+
+    setBusy(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const response = await fetch("/api/pairing/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        cache: "no-store",
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok || result.ok !== true) {
+        throw new Error(
+          typeof result.error === "string"
+            ? result.error
+            : "Could not remove the saved WhatsApp session."
+        );
+      }
+
+      setData((current) =>
+        current
+          ? {
+              ...current,
+              status: "logged_out",
+              session_status: "logged_out",
+              account_jid: null,
+              connected_at: null,
+              last_saved_at: null,
+              qr_data: null,
+              pairing_code: null,
+            }
+          : null
+      );
+
+      setNotice(
+        "Saved WhatsApp session removal was requested successfully. Pair WhatsApp again to reconnect."
+      );
+
+      await load();
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : "WhatsApp session logout failed."
       );
     } finally {
       setBusy(false);
@@ -223,6 +297,8 @@ export default function PairConsole() {
     }
   }
 
+  // Cancels temporary pairing only.
+  // It preserves the saved WhatsApp session.
   async function cancelPairing() {
     setBusy(true);
     setError("");
@@ -312,7 +388,7 @@ export default function PairConsole() {
               }}
             >
               <LogOut size={15} />
-              Logout
+              GitHub Logout
             </button>
           ) : (
             <button
@@ -588,19 +664,50 @@ export default function PairConsole() {
             )}
 
             {connected && (
-              <div className="success-panel">
-                <ShieldCheck size={20} />
+              <>
+                <div className="success-panel">
+                  <ShieldCheck size={20} />
 
-                <div>
-                  <strong>
-                    WhatsApp successfully linked
-                  </strong>
+                  <div>
+                    <strong>
+                      WhatsApp successfully linked
+                    </strong>
 
-                  <span>
-                    Your pairing credentials have been saved.
-                  </span>
+                    <span>
+                      Your pairing credentials have been saved.
+                    </span>
+                  </div>
                 </div>
-              </div>
+
+                {data?.session_id && (
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() =>
+                      void logoutWhatsAppSession()
+                    }
+                    disabled={busy}
+                    style={{
+                      marginTop: 14,
+                      borderColor: "rgba(255,80,100,.45)",
+                      color: "#ff8797",
+                    }}
+                  >
+                    {busy ? (
+                      <RefreshCw
+                        className="spin"
+                        size={17}
+                      />
+                    ) : (
+                      <LogOut size={17} />
+                    )}
+
+                    {busy
+                      ? "Please wait..."
+                      : "Forget WhatsApp Session"}
+                  </button>
+                )}
+              </>
             )}
 
             {error && (
