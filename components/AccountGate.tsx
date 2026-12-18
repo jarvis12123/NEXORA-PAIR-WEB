@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useEffect, useState } from "react";
@@ -127,6 +126,10 @@ export default function AccountGate() {
     }
   }
 
+  // Website account logout.
+  // The server route revokes the server-side GitHub session
+  // and clears the capability cookie.
+  // Supabase local scope signs out this browser only.
   async function logout() {
     setBusy(true);
     setError("");
@@ -154,7 +157,9 @@ export default function AccountGate() {
 
       const supabase = createSupabaseBrowserClient();
 
-      const { error } = await supabase.auth.signOut();
+      const { error } = await supabase.auth.signOut({
+        scope: "local",
+      });
 
       if (error) {
         throw error;
@@ -162,6 +167,7 @@ export default function AccountGate() {
 
       setAuthenticated(false);
       setPassword("");
+      setEmail("");
       setNotice("You have securely signed out of NEXORA.");
     } catch (cause) {
       setError(
