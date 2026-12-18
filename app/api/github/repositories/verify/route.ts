@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 
 import { supabase } from "@/lib/supabase";
@@ -41,6 +42,12 @@ type GitHubContent = {
   content?: string;
 };
 
+type GitHubBranch = {
+  commit?: {
+    sha?: string;
+  };
+};
+
 async function githubRequest<T>(
   token: string,
   path: string
@@ -60,9 +67,7 @@ async function githubRequest<T>(
   );
 
   if (!response.ok) {
-    throw new Error(
-      `GITHUB_API_ERROR_${response.status}`
-    );
+    throw new Error(`GITHUB_API_ERROR_${response.status}`);
   }
 
   return await response.json() as T;
@@ -71,9 +76,7 @@ async function githubRequest<T>(
 function validOrigin(request: NextRequest): boolean {
   const origin = request.headers.get("origin");
 
-  if (!origin) {
-    return false;
-  }
+  if (!origin) return false;
 
   try {
     return new URL(origin).origin ===
@@ -108,10 +111,7 @@ export async function POST(request: NextRequest) {
 
     if (!identity) {
       return json(
-        {
-          ok: false,
-          error: "GitHub login required.",
-        },
+        { ok: false, error: "GitHub login required." },
         401
       );
     }
@@ -157,8 +157,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 4. Verify the installation is already saved
-    // for this exact Website and GitHub identity.
+    // 4. Verify saved GitHub App installation ownership.
     const { data: installation, error: installError } =
       await supabase
         .from("jarvis_github_app_installations")
@@ -197,7 +196,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 5. Resolve the Bot from server-side ownership data.
+    // 5. Resolve Bot using trusted server-side ownership.
     const { data: bot, error: botError } =
       await supabase
         .from("jarvis_bot_instances")
@@ -233,8 +232,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 6. Create a short-lived installation access token.
-    // The private key never leaves the server.
+    // 6. Create short-lived installation access token.
     const installationToken =
       await createInstallationAccessToken(installationId);
 
@@ -242,13 +240,13 @@ export async function POST(request: NextRequest) {
     const repositories: GitHubRepository[] = [];
 
     for (let page = 1; page <= 10; page++) {
-      const result = await githubRequest<GitHubRepositoryList>(
-        installationToken,
-        `/installation/repositories?per_page=100&page=${page}`
-      );
+      const result =
+        await githubRequest<GitHubRepositoryList>(
+          installationToken,
+          `/installation/repositories?per_page=100&page=${page}`
+        );
 
       const batch = result.repositories ?? [];
-
       repositories.push(...batch);
 
       if (
@@ -293,11 +291,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 9. Verify the exact workflow file exists.
-    const workflow = await githubRequest<GitHubContent>(
-      installationToken,
-      `/repos/${encodeURIComponent(repository.owner.login)}/${encodeURIComponent(repository.name)}/contents/${WORKFLOW_PATH.split("/").map(encodeURIComponent).join("/")}?ref=${encodeURIComponent(repository.default_branch)}`
-    );
+    const owner = encodeURIComponent(repository.owner.login);
+    const name = encodeURIComponent(repository.name);
+
+    // 9. Verify exact workflow file.
+    const workflow =
+      await githubRequest<GitHubContent>(
+        installationToken,
+        `/repos/${owner}/${name}/contents/${WORKFLOW_PATH
+          .split("/")
+          .map(encodeURIComponent)
+          .join("/")}?ref=${encodeURIComponent(repository.default_branch)}`
+      );
 
     if (
       workflow.type !== "file" ||
@@ -318,8 +323,6 @@ export async function POST(request: NextRequest) {
       .from(workflow.content, "base64")
       .toString("utf8");
 
-    // Only workflow_dispatch is permitted.
-    // Scheduled execution is deliberately rejected.
     const hasManualTrigger =
       /^\s{2,}workflow_dispatch\s*:/m.test(workflowText);
 
@@ -337,9 +340,29 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // 10. Save verified repository binding atomically.
-    // Every identifier comes from server-side records
-    // or the verified GitHub API response.
+    // 10. Retrieve the real default-branch commit SHA.
+    const branch =
+      await githubRequest<GitHubBranch>(
+        installationToken,
+        `/repos/${owner}/${name}/branches/${encodeURIComponent(repository.default_branch)}`
+      );
+
+    const verifiedSha = branch.commit?.sha;
+
+    if (
+      typeof verifiedSha !== "string" ||
+      !/^[a-f0-9]{40}$/i.test(verifiedSha)
+    ) {
+      return json(
+        {
+          ok: false,
+          error: "Could not verify the repository commit SHA.",
+        },
+        502
+      );
+    }
+
+    // 11. Save verified repository binding atomically.
     const { data: saved, error: saveError } =
       await supabase.rpc(
         "jarvis_save_verified_github_repository",
@@ -355,7 +378,7 @@ export async function POST(request: NextRequest) {
           p_repository_name: repository.name,
           p_default_branch: repository.default_branch,
           p_workflow_path: WORKFLOW_PATH,
-          p_verified_sha: "workflow-content-verified",
+          p_verified_sha: verifiedSha,
         }
       );
 
@@ -378,8 +401,7 @@ export async function POST(request: NextRequest) {
       return json(
         {
           ok: false,
-          error:
-            "Repository ownership verification failed.",
+          error: "Repository ownership verification failed.",
         },
         403
       );
@@ -390,6 +412,7 @@ export async function POST(request: NextRequest) {
       verified: true,
       repository: repository.full_name,
       workflow: WORKFLOW_PATH,
+      verified_sha: verifiedSha,
       message: "GitHub repository successfully verified.",
     });
   } catch (error) {
