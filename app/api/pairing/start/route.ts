@@ -228,7 +228,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Keep the authenticated Website owner for safe catch updates.
+    // Keep authenticated Website owner for safe catch updates.
     websiteUserId = identity.websiteUserId;
 
     // 3. Rate limits: IP and Website account.
@@ -432,7 +432,29 @@ export async function POST(request: NextRequest) {
         uid = created.bot.uid;
       }
 
+      // Ensure botId is valid before creating a capability token.
+      if (!botId) {
+        return response(
+          {
+            ok: false,
+            error: "Could not resolve your Bot identity.",
+          },
+          500
+        );
+      }
+
       rawToken = await saveCapabilityToken(botId);
+    }
+
+    // Ensure a Bot ID exists before continuing.
+    if (!botId) {
+      return response(
+        {
+          ok: false,
+          error: "Could not resolve your Bot identity.",
+        },
+        500
+      );
     }
 
     // 6. Prevent duplicate active pairing requests.
@@ -483,7 +505,7 @@ export async function POST(request: NextRequest) {
 
     // 8. Verify this Bot's Worker session.
     const statusResponse = await workerRequest(
-      `/status?botId=${encodeURIComponent(botId!)}&sessionId=${encodeURIComponent(sessionId!)}`,
+      `/status?botId=${encodeURIComponent(botId)}&sessionId=${encodeURIComponent(sessionId)}`,
       "GET"
     );
 
