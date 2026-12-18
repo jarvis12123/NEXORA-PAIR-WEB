@@ -10,16 +10,17 @@ import {
 import { supabase } from "@/lib/supabase";
 
 const API_VERSION = "2022-11-28";
+const EXPECTED_APP_ID = 6247753;
 
 export const GITHUB_APP_INSTALL_STATE_COOKIE =
   "nexora_github_app_install_state";
 
-type GitHubUser = {
+export type GitHubUser = {
   id: number;
   login: string;
 };
 
-type GitHubInstallation = {
+export type GitHubInstallation = {
   id: number;
   app_id: number;
   account: {
@@ -27,7 +28,7 @@ type GitHubInstallation = {
     login: string;
     type: string;
   } | null;
-  repository_selection: string;
+  repository_selection: "all" | "selected";
 };
 
 function appId(): number {
@@ -39,8 +40,8 @@ function appId(): number {
 
   const parsed = Number(value);
 
-  if (!Number.isSafeInteger(parsed)) {
-    throw new Error("GITHUB_APP_ID is invalid.");
+  if (!Number.isSafeInteger(parsed) || parsed !== EXPECTED_APP_ID) {
+    throw new Error("Unexpected GitHub App ID.");
   }
 
   return parsed;
@@ -57,19 +58,14 @@ function appSlug(): string {
 }
 
 function hash(value: string): string {
-  return createHash("sha256")
-    .update(value, "utf8")
-    .digest("hex");
+  return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
 function equal(a: string, b: string): boolean {
   const left = Buffer.from(a);
   const right = Buffer.from(b);
 
-  return (
-    left.length === right.length &&
-    timingSafeEqual(left, right)
-  );
+  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 export function verifyInstallState(
@@ -128,30 +124,18 @@ export async function consumeInstallIntent(
     return false;
   }
 
-  const { data: intent, error } = await supabase
+  const { data, error } = await supabase
     .from("jarvis_github_app_install_intents")
-    .select("id")
+    .update({ consumed_at: new Date().toISOString() })
     .eq("state_hash", hash(state))
     .eq("website_user_id", websiteUserId)
     .eq("github_user_id", githubUserId)
     .is("consumed_at", null)
     .gt("expires_at", new Date().toISOString())
-    .maybeSingle();
-
-  if (error || !intent) {
-    return false;
-  }
-
-  // Atomic one-time consumption. Concurrent callbacks cannot both win.
-  const { data: consumed, error: consumeError } = await supabase
-    .from("jarvis_github_app_install_intents")
-    .update({ consumed_at: new Date().toISOString() })
-    .eq("id", intent.id)
-    .is("consumed_at", null)
     .select("id")
     .maybeSingle();
 
-  return !consumeError && Boolean(consumed);
+  return !error && Boolean(data);
 }
 
 export async function exchangeGitHubInstallCode(
@@ -165,7 +149,7 @@ export async function exchangeGitHubInstallCode(
     throw new Error("GitHub OAuth environment is incomplete.");
   }
 
-  const tokenResponse = await fetch(
+  const response = await fetch(
     "https://github.com/login/oauth/access_token",
     {
       method: "POST",
@@ -184,11 +168,11 @@ export async function exchangeGitHubInstallCode(
     }
   );
 
-  if (!tokenResponse.ok) {
+  if (!response.ok) {
     throw new Error("GitHub installation authorization failed.");
   }
 
-  const tokenData = await tokenResponse.json() as {
+  const tokenData = await response.json() as {
     access_token?: string;
     error?: string;
   };
@@ -268,16 +252,20 @@ export async function verifyUserInstallation(
     installations?: GitHubInstallation[];
   };
 
-  const expectedAppId = appId();
-
   const installation = (data.installations ?? []).find(
     (item) =>
       item.id === installationId &&
-      item.app_id === expectedAppId
+      item.app_id === appId()
   );
 
   if (!installation) {
     throw new Error("GITHUB_APP_INSTALLATION_NOT_VERIFIED");
+  }
+
+  if (
+    !["all", "selected"].includes(installation.repository_selection)
+  ) {
+    throw new Error("Invalid installation repository selection.");
   }
 
   return installation;
@@ -290,44 +278,33 @@ export async function saveVerifiedInstallation(input: {
 }): Promise<void> {
   const { installation, websiteUserId, githubUserId } = input;
 
-  const { data: existing, error: lookupError } = await supabase
-    .from("jarvis_github_app_installations")
-    .select("website_user_id,github_user_id,app_id")
-    .eq("installation_id", installation.id)
-    .maybeSingle();
-
-  if (lookupError) {
-    throw new Error("Could not check existing installation ownership.");
-  }
-
   if (
-    existing &&
-    (
-      existing.website_user_id !== websiteUserId ||
-      Number(existing.github_user_id) !== githubUserId ||
-      Number(existing.app_id) !== appId()
-    )
+    installation.app_id !== appId() ||
+    !Number.isSafeInteger(installation.id) ||
+    installation.id <= 0
   ) {
-    throw new Error("GITHUB_INSTALLATION_OWNERSHIP_CONFLICT");
+    throw new Error("Invalid GitHub App installation.");
   }
 
-  const { error } = await supabase
-    .from("jarvis_github_app_installations")
-    .upsert(
-      {
-        installation_id: installation.id,
-        app_id: appId(),
-        website_user_id: websiteUserId,
-        github_user_id: githubUserId,
-        account_login: installation.account?.login ?? null,
-        account_type: installation.account?.type ?? null,
-        repository_selection: installation.repository_selection,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: "installation_id" }
-    );
+  const { data, error } = await supabase.rpc(
+    "jarvis_save_github_app_installation",
+    {
+      p_installation_id: installation.id,
+      p_app_id: installation.app_id,
+      p_website_user_id: websiteUserId,
+      p_github_user_id: githubUserId,
+      p_account_login: installation.account?.login ?? null,
+      p_account_type: installation.account?.type ?? null,
+      p_repository_selection: installation.repository_selection,
+    }
+  );
 
   if (error) {
+    console.error("Installation save RPC failed:", error.message);
     throw new Error("Could not save verified GitHub installation.");
+  }
+
+  if (data !== true) {
+    throw new Error("GITHUB_INSTALLATION_OWNERSHIP_CONFLICT");
   }
 }
