@@ -6,9 +6,12 @@ import {
 } from "@/lib/github-oauth";
 import { getGitHubIdentity } from "@/lib/pair-auth";
 import { getInstallations } from "@/lib/github-api";
+import { supabase } from "@/lib/supabase";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const APP_ID = 6247753;
 
 export async function GET(request: NextRequest) {
   try {
@@ -31,11 +34,48 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const installations = await getInstallations(token);
+    const { data: saved, error: savedError } = await supabase
+      .from("jarvis_github_app_installations")
+      .select(
+        "installation_id,account_login,account_type,repository_selection"
+      )
+      .eq("app_id", APP_ID)
+      .eq("website_user_id", identity.websiteUserId)
+      .eq("github_user_id", identity.githubUserId);
 
-    return NextResponse.json(
-      {
-        installations: installations.map((item) => ({
+    if (savedError) {
+      console.error("Saved installation lookup:", savedError.message);
+
+      return NextResponse.json(
+        { error: "Could not verify saved App installations." },
+        { status: 503 }
+      );
+    }
+
+    const githubInstallations = await getInstallations(token);
+
+    const savedIds = new Map(
+      (saved ?? []).map((item) => [
+        Number(item.installation_id),
+        item,
+      ])
+    );
+
+    const installations = githubInstallations
+      .filter((item) => savedIds.has(Number(item.id)))
+      .filter((item) => {
+        const stored = savedIds.get(Number(item.id));
+
+        return (
+          !!stored &&
+          (stored.account_login ?? "").toLowerCase() ===
+            (item.account?.login ?? "").toLowerCase()
+        );
+      })
+      .map((item) => {
+        const stored = savedIds.get(Number(item.id))!;
+
+        return {
           id: item.id,
           account: item.account
             ? {
@@ -44,11 +84,18 @@ export async function GET(request: NextRequest) {
                 type: item.account.type,
               }
             : null,
-          repositorySelection: item.repository_selection,
+          repositorySelection: stored.repository_selection,
           targetType: item.target_type,
-        })),
-      },
-      { headers: { "Cache-Control": "no-store" } }
+        };
+      });
+
+    return NextResponse.json(
+      { installations },
+      {
+        headers: {
+          "Cache-Control": "no-store, no-cache, must-revalidate",
+        },
+      }
     );
   } catch (error) {
     const message =
@@ -57,7 +104,7 @@ export async function GET(request: NextRequest) {
     console.error("GitHub installations lookup:", message);
 
     return NextResponse.json(
-      { error: "Could not load GitHub App installations." },
+      { error: "Could not load verified GitHub App installations." },
       { status: message === "GITHUB_TOKEN_EXPIRED" ? 401 : 502 }
     );
   }
