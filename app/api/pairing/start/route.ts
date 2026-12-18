@@ -501,9 +501,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // IMPORTANT:
+    // Only inspect this Bot's own WhatsApp session.
+    // Worker.socket_active is global and may belong to another user.
+    // The Worker independently enforces per-session duplicate protection
+    // and its global pairing capacity limit.
     if (
-      workerStatus?.whatsapp?.session_status === "connected" ||
-      workerStatus?.worker?.socket_active === true
+      workerStatus?.whatsapp?.session_status === "connected"
     ) {
       return response(
         {
@@ -646,6 +650,8 @@ export async function POST(request: NextRequest) {
           error_message: "Pairing could not be started.",
         })
         .eq("pairing_id", pairingId)
+        .eq("bot_id", botId)
+        .eq("owner_user_id", undefined)
         .eq("status", "queued");
     }
 
