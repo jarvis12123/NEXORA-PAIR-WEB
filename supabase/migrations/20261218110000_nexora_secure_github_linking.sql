@@ -1,3 +1,4 @@
+
 begin;
 
 create or replace function public.jarvis_link_github_identity(
@@ -12,7 +13,9 @@ set search_path = pg_catalog, public
 as $$
 declare
   v_identity_id uuid;
+  v_lock_key bigint;
 begin
+  -- Validate all untrusted inputs.
   if p_website_user_id is null
      or p_github_user_id is null
      or p_github_user_id <= 0
@@ -22,6 +25,25 @@ begin
     raise exception 'INVALID_GITHUB_LINK_INPUT';
   end if;
 
+  -- Acquire deterministic transaction-scoped locks.
+  -- This serializes linking for both the Website user
+  -- and the GitHub identity.
+  for v_lock_key in
+    select lock_key
+    from unnest(array[
+      hashtextextended(
+        'website:' || p_website_user_id::text, 0
+      ),
+      hashtextextended(
+        'github:' || p_github_user_id::text, 0
+      )
+    ]::bigint[]) as lock_keys(lock_key)
+    order by lock_key
+  loop
+    perform pg_advisory_xact_lock(v_lock_key);
+  end loop;
+
+  -- Find and lock an existing GitHub identity.
   select id
     into v_identity_id
   from public.jarvis_github_users
@@ -39,6 +61,8 @@ begin
       raise exception 'GITHUB_IDENTITY_ALREADY_LINKED';
     end if;
   else
+    -- Insert inactive first to avoid violating the
+    -- one-active-identity-per-Website-user index.
     insert into public.jarvis_github_users (
       github_user_id,
       github_login,
@@ -50,24 +74,41 @@ begin
       p_github_user_id,
       p_github_login,
       p_website_user_id,
-      true,
+      false,
       now()
     )
     returning id into v_identity_id;
   end if;
 
-  -- Never silently transfer a Bot owned by another Website account.
+  -- Never transfer records owned by another Website account.
   if exists (
     select 1
     from public.jarvis_bot_instances
     where github_identity_id = v_identity_id
-      and owner_user_id is not null
       and owner_user_id <> p_website_user_id
   ) then
     raise exception 'BOT_OWNERSHIP_CONFLICT';
   end if;
 
-  -- Preserve existing Bot records while filling their Website owner.
+  if exists (
+    select 1
+    from public.jarvis_bot_pairing_requests
+    where github_identity_id = v_identity_id
+      and owner_user_id <> p_website_user_id
+  ) then
+    raise exception 'PAIRING_OWNERSHIP_CONFLICT';
+  end if;
+
+  if exists (
+    select 1
+    from public.jarvis_bot_github_repositories
+    where github_identity_id = v_identity_id
+      and owner_user_id <> p_website_user_id
+  ) then
+    raise exception 'REPOSITORY_OWNERSHIP_CONFLICT';
+  end if;
+
+  -- Preserve existing records and fill missing Website owners.
   update public.jarvis_bot_instances
   set owner_user_id = p_website_user_id
   where github_identity_id = v_identity_id
@@ -83,7 +124,7 @@ begin
   where github_identity_id = v_identity_id
     and owner_user_id is null;
 
-  -- Deactivate all other GitHub identities for this Website user.
+  -- Deactivate other GitHub identities for this Website user.
   update public.jarvis_github_users
   set
     is_active = false,
@@ -92,7 +133,8 @@ begin
     and id <> v_identity_id
     and is_active = true;
 
-  -- Revoke sessions belonging to the user's other GitHub identities.
+  -- Revoke sessions and remove encrypted tokens
+  -- belonging to the user's other GitHub identities.
   update public.jarvis_github_web_sessions
   set
     revoked_at = now(),
@@ -113,7 +155,7 @@ begin
   )
   and revoked_at is null;
 
-  -- Revoke any previous browser sessions for this identity too.
+  -- Revoke previous sessions for the selected identity too.
   update public.jarvis_github_web_sessions
   set
     revoked_at = now(),
@@ -129,6 +171,8 @@ begin
   where owner_user_id = v_identity_id
     and revoked_at is null;
 
+  -- Activate the selected identity only after other identities
+  -- have been deactivated.
   update public.jarvis_github_users
   set
     website_user_id = p_website_user_id,
