@@ -113,7 +113,7 @@ export function githubAuthorizationUrl(
 
 async function exchangeTokenRequest(
   body: Record<string, string>
-): Promise<OAuthTokenResponse> {
+): Promise<OAuthTokenResponse & { access_token: string }> {
   const response = await fetch(
     "https://github.com/login/oauth/access_token",
     {
@@ -138,11 +138,18 @@ async function exchangeTokenRequest(
 
   const result = (await response.json()) as OAuthTokenResponse;
 
-  if (result.error || typeof result.access_token !== "string") {
+  if (
+    result.error ||
+    typeof result.access_token !== "string" ||
+    result.access_token.length === 0
+  ) {
     throw new Error("GitHub authorization was rejected.");
   }
 
-  return result;
+  return {
+    ...result,
+    access_token: result.access_token,
+  };
 }
 
 export async function exchangeGitHubCode(
@@ -155,9 +162,11 @@ export async function exchangeGitHubCode(
     code_verifier: verifier,
   });
 
+  const accessToken = tokenResult.access_token;
+
   const userResponse = await fetch("https://api.github.com/user", {
     headers: {
-      Authorization: `Bearer ${tokenResult.access_token}`,
+      Authorization: `Bearer ${accessToken}`,
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": API_VERSION,
       "User-Agent": "NEXORA-JARVIS",
@@ -170,23 +179,38 @@ export async function exchangeGitHubCode(
     throw new Error("Could not verify GitHub identity.");
   }
 
-  const user = await userResponse.json();
+  const user: unknown = await userResponse.json();
 
   if (
-    !Number.isSafeInteger(user.id) ||
-    user.id < 1 ||
-    typeof user.login !== "string" ||
-    !/^[A-Za-z0-9-]{1,39}$/.test(user.login)
+    typeof user !== "object" ||
+    user === null ||
+    !("id" in user) ||
+    !("login" in user)
+  ) {
+    throw new Error("Invalid GitHub user identity.");
+  }
+
+  const githubUser = user as {
+    id: unknown;
+    login: unknown;
+  };
+
+  if (
+    typeof githubUser.id !== "number" ||
+    !Number.isSafeInteger(githubUser.id) ||
+    githubUser.id < 1 ||
+    typeof githubUser.login !== "string" ||
+    !/^[A-Za-z0-9-]{1,39}$/.test(githubUser.login)
   ) {
     throw new Error("Invalid GitHub user identity.");
   }
 
   return {
     githubUser: {
-      id: user.id,
-      login: user.login,
+      id: githubUser.id,
+      login: githubUser.login,
     },
-    accessToken: tokenResult.access_token,
+    accessToken,
     refreshToken: tokenResult.refresh_token ?? null,
     accessTokenExpiresAt: expiryFromSeconds(tokenResult.expires_in),
     refreshTokenExpiresAt: expiryFromSeconds(
@@ -304,7 +328,7 @@ async function refreshAccessToken(
     refresh_token: refreshToken,
   });
 
-  const access = encrypt(result.access_token!);
+  const access = encrypt(result.access_token);
   const refresh = result.refresh_token
     ? encrypt(result.refresh_token)
     : null;
@@ -336,7 +360,7 @@ async function refreshAccessToken(
     throw new Error("Could not update GitHub access token.");
   }
 
-  return result.access_token!;
+  return result.access_token;
 }
 
 export async function getGitHubAccessToken(
