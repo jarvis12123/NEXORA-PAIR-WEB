@@ -90,7 +90,11 @@ async function consumeRateLimit(
   );
 
   if (error) {
-    console.error("Pair rate limit error:", error.message);
+    console.error(
+      "Pair rate limit error:",
+      error.message
+    );
+
     throw new Error("Rate limiting is unavailable.");
   }
 
@@ -108,12 +112,85 @@ async function workerRequest(
     method,
     headers: {
       Authorization: `Bearer ${env("WORKER_API_TOKEN")}`,
-      ...(body ? { "Content-Type": "application/json" } : {}),
+      ...(body
+        ? { "Content-Type": "application/json" }
+        : {}),
     },
     ...(body ? { body: JSON.stringify(body) } : {}),
     cache: "no-store",
     signal: AbortSignal.timeout(12_000),
   });
+}
+
+/**
+ * Ensure this Bot has exactly one session record.
+ *
+ * If the session is missing, create an idle session.
+ * If another concurrent request creates it first,
+ * retrieve and reuse that session.
+ */
+async function ensureBotSession(botId: string) {
+  const { data: existing, error: lookupError } =
+    await supabase
+      .from("jarvis_bot_session_state")
+      .select("session_id,status")
+      .eq("bot_id", botId)
+      .maybeSingle();
+
+  if (lookupError) {
+    console.error(
+      "Bot session lookup failed:",
+      lookupError.message
+    );
+
+    throw new Error(
+      "Could not verify your Bot session."
+    );
+  }
+
+  if (existing) {
+    return existing;
+  }
+
+  const sessionId = randomUUID();
+
+  const { error: insertError } = await supabase
+    .from("jarvis_bot_session_state")
+    .insert({
+      bot_id: botId,
+      session_id: sessionId,
+      status: "idle",
+    });
+
+  if (!insertError) {
+    return {
+      session_id: sessionId,
+      status: "idle",
+    };
+  }
+
+  // Handle a concurrent request creating the same Bot session.
+  if (insertError.code === "23505") {
+    const { data: concurrentSession, error: retryError } =
+      await supabase
+        .from("jarvis_bot_session_state")
+        .select("session_id,status")
+        .eq("bot_id", botId)
+        .maybeSingle();
+
+    if (!retryError && concurrentSession) {
+      return concurrentSession;
+    }
+  }
+
+  console.error(
+    "Bot session initialization failed:",
+    insertError.message
+  );
+
+  throw new Error(
+    "Could not initialize your Bot session."
+  );
 }
 
 async function createBotForGitHubIdentity(
@@ -132,11 +209,17 @@ async function createBotForGitHubIdentity(
       bot_name: "J.A.R.V.I.S.",
       status: "pairing_pending",
     })
-    .select("id,uid,status,owner_user_id,github_identity_id")
+    .select(
+      "id,uid,status,owner_user_id,github_identity_id"
+    )
     .single();
 
   if (botError || !bot) {
-    console.error("Bot creation failed:", botError?.message);
+    console.error(
+      "Bot creation failed:",
+      botError?.message
+    );
+
     throw new Error("Could not create your Bot.");
   }
 
@@ -161,10 +244,15 @@ async function createBotForGitHubIdentity(
       .eq("owner_user_id", websiteUserId)
       .eq("github_identity_id", identityId);
 
-    throw new Error("Could not initialize your Bot session.");
+    throw new Error(
+      "Could not initialize your Bot session."
+    );
   }
 
-  return { bot, sessionId };
+  return {
+    bot,
+    sessionId,
+  };
 }
 
 async function findExistingOwnedBot(
@@ -173,7 +261,9 @@ async function findExistingOwnedBot(
 ) {
   const { data, error } = await supabase
     .from("jarvis_bot_instances")
-    .select("id,uid,status,owner_user_id,github_identity_id")
+    .select(
+      "id,uid,status,owner_user_id,github_identity_id"
+    )
     .eq("owner_user_id", websiteUserId)
     .in("status", [...ACTIVE_BOT_STATUSES])
     .order("created_at", { ascending: false })
@@ -181,8 +271,14 @@ async function findExistingOwnedBot(
     .maybeSingle();
 
   if (error) {
-    console.error("Existing Bot lookup failed:", error.message);
-    throw new Error("Could not verify your existing Bot.");
+    console.error(
+      "Existing Bot lookup failed:",
+      error.message
+    );
+
+    throw new Error(
+      "Could not verify your existing Bot."
+    );
   }
 
   if (!data) {
@@ -209,29 +305,32 @@ export async function POST(request: NextRequest) {
     // 1. Same-origin protection.
     if (!validOrigin(request)) {
       return response(
-        { ok: false, error: "Invalid request origin." },
+        {
+          ok: false,
+          error: "Invalid request origin.",
+        },
         403
       );
     }
 
-    // 2. Require authenticated Website + linked GitHub identity.
+    // 2. Require Website login and linked GitHub identity.
     const identity = await getGitHubIdentity(request);
 
     if (!identity) {
       return response(
         {
           ok: false,
-          error: "Please sign in to your Website account and connect GitHub.",
+          error:
+            "Please sign in to your Website account and connect GitHub.",
           code: "GITHUB_LOGIN_REQUIRED",
         },
         401
       );
     }
 
-    // Keep authenticated Website owner for safe catch updates.
     websiteUserId = identity.websiteUserId;
 
-    // 3. Rate limits: IP and Website account.
+    // 3. IP and Website account rate limits.
     if (
       !(await consumeRateLimit(
         request,
@@ -241,7 +340,10 @@ export async function POST(request: NextRequest) {
       ))
     ) {
       return response(
-        { ok: false, error: "Too many requests. Try again later." },
+        {
+          ok: false,
+          error: "Too many requests. Try again later.",
+        },
         429
       );
     }
@@ -255,26 +357,38 @@ export async function POST(request: NextRequest) {
       ))
     ) {
       return response(
-        { ok: false, error: "Your pairing limit has been reached." },
+        {
+          ok: false,
+          error: "Your pairing limit has been reached.",
+        },
         429
       );
     }
 
     // 4. Validate request body.
-    let body: { method?: unknown; phone?: unknown };
+    let body: {
+      method?: unknown;
+      phone?: unknown;
+    };
 
     try {
       body = await request.json();
     } catch {
       return response(
-        { ok: false, error: "Invalid JSON request." },
+        {
+          ok: false,
+          error: "Invalid JSON request.",
+        },
         400
       );
     }
 
     if (!body || typeof body !== "object") {
       return response(
-        { ok: false, error: "Invalid request body." },
+        {
+          ok: false,
+          error: "Invalid request body.",
+        },
         400
       );
     }
@@ -283,7 +397,10 @@ export async function POST(request: NextRequest) {
 
     if (method !== "qr" && method !== "code") {
       return response(
-        { ok: false, error: "Method must be qr or code." },
+        {
+          ok: false,
+          error: "Method must be qr or code.",
+        },
         400
       );
     }
@@ -300,13 +417,14 @@ export async function POST(request: NextRequest) {
       return response(
         {
           ok: false,
-          error: "Enter a valid international phone number without +.",
+          error:
+            "Enter a valid international phone number without +.",
         },
         400
       );
     }
 
-    // 5. Resolve Bot through capability or Website ownership.
+    // 5. Resolve Bot through capability or ownership.
     const capability =
       await getCapabilityFromRequest(request);
 
@@ -314,24 +432,28 @@ export async function POST(request: NextRequest) {
     let uid: string;
 
     if (capability) {
+      // Existing capability: verify both ownership dimensions.
       botId = capability.botId;
 
-      const { data: bot, error: botError } = await supabase
-        .from("jarvis_bot_instances")
-        .select(
-          "id,uid,status,github_identity_id,owner_user_id"
-        )
-        .eq("id", botId)
-        .maybeSingle();
+      const { data: bot, error: botError } =
+        await supabase
+          .from("jarvis_bot_instances")
+          .select(
+            "id,uid,status,github_identity_id,owner_user_id"
+          )
+          .eq("id", botId)
+          .maybeSingle();
 
       if (botError || !bot) {
         return response(
-          { ok: false, error: "Your Bot access is unavailable." },
+          {
+            ok: false,
+            error: "Your Bot access is unavailable.",
+          },
           401
         );
       }
 
-      // Both ownership dimensions must match.
       if (
         bot.github_identity_id !== identity.ownerUserId ||
         bot.owner_user_id !== identity.websiteUserId
@@ -339,31 +461,22 @@ export async function POST(request: NextRequest) {
         return response(
           {
             ok: false,
-            error: "This Bot does not belong to your Website account.",
+            error:
+              "This Bot does not belong to your Website account.",
           },
           403
         );
       }
 
-      const { data: session, error: sessionError } =
-        await supabase
-          .from("jarvis_bot_session_state")
-          .select("session_id,status")
-          .eq("bot_id", botId)
-          .maybeSingle();
-
-      if (sessionError || !session) {
-        return response(
-          { ok: false, error: "Your Bot session was not found." },
-          404
-        );
-      }
+      // FIX: initialize a missing session instead of returning 404.
+      const session = await ensureBotSession(botId);
 
       if (session.status === "connected") {
         return response(
           {
             ok: false,
-            error: "This WhatsApp session is already connected.",
+            error:
+              "This WhatsApp session is already connected.",
           },
           409
         );
@@ -381,7 +494,10 @@ export async function POST(request: NextRequest) {
         ))
       ) {
         return response(
-          { ok: false, error: "Pairing limit reached." },
+          {
+            ok: false,
+            error: "Pairing limit reached.",
+          },
           429
         );
       }
@@ -396,25 +512,15 @@ export async function POST(request: NextRequest) {
         botId = existingBot.id;
         uid = existingBot.uid;
 
-        const { data: session, error: sessionError } =
-          await supabase
-            .from("jarvis_bot_session_state")
-            .select("session_id,status")
-            .eq("bot_id", botId)
-            .maybeSingle();
-
-        if (sessionError || !session) {
-          return response(
-            { ok: false, error: "Your Bot session was not found." },
-            404
-          );
-        }
+        // FIX: repair a missing session for this owned Bot.
+        const session = await ensureBotSession(botId);
 
         if (session.status === "connected") {
           return response(
             {
               ok: false,
-              error: "This WhatsApp session is already connected.",
+              error:
+                "This WhatsApp session is already connected.",
             },
             409
           );
@@ -432,7 +538,6 @@ export async function POST(request: NextRequest) {
         uid = created.bot.uid;
       }
 
-      // Ensure botId is valid before creating a capability token.
       if (!botId) {
         return response(
           {
@@ -443,10 +548,10 @@ export async function POST(request: NextRequest) {
         );
       }
 
+      // Save a capability for this verified Bot.
       rawToken = await saveCapabilityToken(botId);
     }
 
-    // Ensure a Bot ID exists before continuing.
     if (!botId) {
       return response(
         {
@@ -458,24 +563,34 @@ export async function POST(request: NextRequest) {
     }
 
     // 6. Prevent duplicate active pairing requests.
-    const { data: activePairing, error: activeError } =
-      await supabase
-        .from("jarvis_bot_pairing_requests")
-        .select("pairing_id,status,expires_at")
-        .eq("bot_id", botId)
-        .eq("owner_user_id", identity.websiteUserId)
-        .in("status", ["queued", "starting", "qr", "code"])
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
+    const {
+      data: activePairing,
+      error: activeError,
+    } = await supabase
+      .from("jarvis_bot_pairing_requests")
+      .select("pairing_id,status,expires_at")
+      .eq("bot_id", botId)
+      .eq("owner_user_id", identity.websiteUserId)
+      .in("status", [
+        "queued",
+        "starting",
+        "qr",
+        "code",
+      ])
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
 
     if (activeError) {
-      throw new Error("Could not check existing pairing requests.");
+      throw new Error(
+        "Could not check existing pairing requests."
+      );
     }
 
     if (
       activePairing?.expires_at &&
-      new Date(activePairing.expires_at).getTime() > Date.now()
+      new Date(activePairing.expires_at).getTime() >
+        Date.now()
     ) {
       return response(
         {
@@ -488,16 +603,25 @@ export async function POST(request: NextRequest) {
     }
 
     // 7. Confirm Railway Worker health.
-    const workerBase = env("WORKER_API_URL").replace(/\/+$/, "");
+    const workerBase = env("WORKER_API_URL").replace(
+      /\/+$/,
+      ""
+    );
 
-    const health = await fetch(`${workerBase}/health`, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(5000),
-    });
+    const health = await fetch(
+      `${workerBase}/health`,
+      {
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000),
+      }
+    );
 
     if (!health.ok) {
       return response(
-        { ok: false, error: "Railway Worker is not healthy." },
+        {
+          ok: false,
+          error: "Railway Worker is not healthy.",
+        },
         503,
         rawToken
       );
@@ -511,7 +635,10 @@ export async function POST(request: NextRequest) {
 
     if (!statusResponse.ok) {
       return response(
-        { ok: false, error: "Could not verify the Worker session." },
+        {
+          ok: false,
+          error: "Could not verify the Worker session.",
+        },
         502,
         rawToken
       );
@@ -521,28 +648,32 @@ export async function POST(request: NextRequest) {
 
     if (workerStatus?.success !== true) {
       return response(
-        { ok: false, error: "Invalid Worker session response." },
+        {
+          ok: false,
+          error: "Invalid Worker session response.",
+        },
         502,
         rawToken
       );
     }
 
     // Only inspect this Bot's own WhatsApp session.
-    // Do not use Worker.socket_active because it is global.
     if (
-      workerStatus?.whatsapp?.session_status === "connected"
+      workerStatus?.whatsapp?.session_status ===
+      "connected"
     ) {
       return response(
         {
           ok: false,
-          error: "This Bot already has an active WhatsApp connection.",
+          error:
+            "This Bot already has an active WhatsApp connection.",
         },
         409,
         rawToken
       );
     }
 
-    // 9. Save pairing request with both ownership IDs.
+    // 9. Save pairing request.
     pairingId = randomUUID();
 
     const expiresAt = new Date(
@@ -566,9 +697,13 @@ export async function POST(request: NextRequest) {
     if (method === "code") {
       const encrypted = encrypt(phone);
 
-      pairingRow.phone_ciphertext = encrypted.ciphertext;
+      pairingRow.phone_ciphertext =
+        encrypted.ciphertext;
+
       pairingRow.phone_iv = encrypted.iv;
-      pairingRow.phone_auth_tag = encrypted.auth_tag;
+
+      pairingRow.phone_auth_tag =
+        encrypted.auth_tag;
     }
 
     const { error: insertError } = await supabase
@@ -576,8 +711,14 @@ export async function POST(request: NextRequest) {
       .insert(pairingRow);
 
     if (insertError) {
-      console.error("Pairing insert failed:", insertError.message);
-      throw new Error("Could not save the pairing request.");
+      console.error(
+        "Pairing insert failed:",
+        insertError.message
+      );
+
+      throw new Error(
+        "Could not save the pairing request."
+      );
     }
 
     // 10. Dispatch to Railway Worker.
@@ -597,8 +738,11 @@ export async function POST(request: NextRequest) {
         }
       );
     } catch (error) {
-      // A timeout does not prove that Worker rejected the request.
-      console.error("Worker dispatch outcome unknown:", error);
+      // Timeout does not prove that Worker rejected the request.
+      console.error(
+        "Worker dispatch outcome unknown:",
+        error
+      );
 
       return response(
         {
@@ -662,7 +806,9 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error(
       "Pairing start failed:",
-      error instanceof Error ? error.message : "Unknown error"
+      error instanceof Error
+        ? error.message
+        : "Unknown error"
     );
 
     if (pairingId && !dispatchAttempted) {
@@ -688,7 +834,9 @@ export async function POST(request: NextRequest) {
         ok: false,
         error: message,
       },
-      message.includes("another GitHub identity") ? 409 : 500,
+      message.includes("another GitHub identity")
+        ? 409
+        : 500,
       rawToken
     );
   }
