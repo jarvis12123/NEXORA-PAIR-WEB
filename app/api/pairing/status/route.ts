@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from "next/server";
 
 import { supabase } from "@/lib/supabase";
@@ -167,11 +168,12 @@ export async function GET(request: NextRequest) {
 
     const botId = context.botId;
 
-    // 2. Retrieve only the owned Bot.
+    // 2. Verify both Website User ownership and GitHub identity.
     const { data: bot, error: botError } = await supabase
       .from("jarvis_bot_instances")
       .select("id,uid,status")
       .eq("id", botId)
+      .eq("owner_user_id", context.identity.websiteUserId)
       .eq("github_identity_id", context.identity.ownerUserId)
       .maybeSingle();
 
@@ -191,7 +193,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // 3. Retrieve session.
+    // 3. Retrieve this Bot's session.
     const { data: session, error: sessionError } =
       await supabase
         .from("jarvis_bot_session_state")
@@ -217,7 +219,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // 4. Retrieve latest pairing request.
+    // 4. Retrieve latest pairing request for this Bot and GitHub identity.
     const { data: pairing, error: pairingError } =
       await supabase
         .from("jarvis_bot_pairing_requests")
