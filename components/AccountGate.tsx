@@ -1,9 +1,16 @@
+
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
 import { createSupabaseBrowserClient } from "@/lib/supabase-browser";
 import PairConsole from "@/components/PairConsole";
-import { LockKeyhole, Mail, ShieldCheck, UserPlus, LogIn } from "lucide-react";
+import {
+  LockKeyhole,
+  Mail,
+  ShieldCheck,
+  UserPlus,
+  LogIn,
+} from "lucide-react";
 
 type Mode = "login" | "signup";
 
@@ -37,6 +44,7 @@ export default function AccountGate() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
     setBusy(true);
     setError("");
     setNotice("");
@@ -99,19 +107,48 @@ export default function AccountGate() {
   async function logout() {
     setBusy(true);
     setError("");
+    setNotice("");
 
     try {
+      // First revoke the GitHub web session
+      // and clear server-side session cookies.
+      const response = await fetch("/api/account/logout", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        cache: "no-store",
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok || result.ok !== true) {
+        throw new Error(
+          typeof result.error === "string"
+            ? result.error
+            : "Secure session logout failed."
+        );
+      }
+
+      // Sign out Website Auth after server-side
+      // GitHub session revocation succeeds.
       const supabase = createSupabaseBrowserClient();
+
       const { error } = await supabase.auth.signOut();
 
-      if (error) throw error;
+      if (error) {
+        throw error;
+      }
 
       setAuthenticated(false);
       setPassword("");
-      setNotice("You have signed out of your NEXORA account.");
+      setNotice("You have securely signed out of NEXORA.");
     } catch (cause) {
       setError(
-        cause instanceof Error ? cause.message : "Logout failed."
+        cause instanceof Error
+          ? cause.message
+          : "Logout failed. Please try again."
       );
     } finally {
       setBusy(false);
@@ -136,10 +173,26 @@ export default function AccountGate() {
             WEBSITE ACCOUNT ACTIVE
           </span>
 
-          <button type="button" onClick={() => void logout()} disabled={busy}>
+          <button
+            type="button"
+            onClick={() => void logout()}
+            disabled={busy}
+          >
             {busy ? "Please wait..." : "Website Logout"}
           </button>
         </div>
+
+        {error && (
+          <div className="account-message error" role="alert">
+            {error}
+          </div>
+        )}
+
+        {notice && (
+          <div className="account-message" role="status">
+            {notice}
+          </div>
+        )}
 
         <PairConsole />
       </>
@@ -153,6 +206,7 @@ export default function AccountGate() {
       <section className="account-card">
         <div className="account-brand">
           <div className="account-logo">N</div>
+
           <div>
             <strong>NEXORA</strong>
             <span>J.A.R.V.I.S. CONTROL PLATFORM</span>
@@ -164,7 +218,9 @@ export default function AccountGate() {
         </div>
 
         <h1>
-          {mode === "login" ? "Welcome back." : "Create your account."}
+          {mode === "login"
+            ? "Welcome back."
+            : "Create your account."}
         </h1>
 
         <p className="account-description">
@@ -202,9 +258,13 @@ export default function AccountGate() {
         </div>
 
         <form onSubmit={submit}>
-          <label htmlFor="account-email">EMAIL ADDRESS</label>
+          <label htmlFor="account-email">
+            EMAIL ADDRESS
+          </label>
+
           <div className="account-input">
             <Mail size={17} />
+
             <input
               id="account-email"
               type="email"
@@ -216,9 +276,13 @@ export default function AccountGate() {
             />
           </div>
 
-          <label htmlFor="account-password">PASSWORD</label>
+          <label htmlFor="account-password">
+            PASSWORD
+          </label>
+
           <div className="account-input">
             <LockKeyhole size={17} />
+
             <input
               id="account-password"
               type="password"
@@ -226,14 +290,20 @@ export default function AccountGate() {
               onChange={(event) => setPassword(event.target.value)}
               placeholder="At least 8 characters"
               autoComplete={
-                mode === "login" ? "current-password" : "new-password"
+                mode === "login"
+                  ? "current-password"
+                  : "new-password"
               }
               minLength={8}
               required
             />
           </div>
 
-          <button className="account-submit" type="submit" disabled={busy}>
+          <button
+            className="account-submit"
+            type="submit"
+            disabled={busy}
+          >
             {busy
               ? "Please wait..."
               : mode === "login"
@@ -256,9 +326,10 @@ export default function AccountGate() {
 
         <div className="account-security">
           <ShieldCheck size={17} />
+
           <span>
-            Secure Supabase authentication. Your password is never stored
-            in the NEXORA application database.
+            Secure Supabase authentication. Your password is never
+            stored in the NEXORA application database.
           </span>
         </div>
 
