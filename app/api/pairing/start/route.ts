@@ -203,6 +203,7 @@ export async function POST(request: NextRequest) {
   let botId: string | null = null;
   let rawToken: string | null = null;
   let dispatchAttempted = false;
+  let websiteUserId: string | null = null;
 
   try {
     // 1. Same-origin protection.
@@ -226,6 +227,9 @@ export async function POST(request: NextRequest) {
         401
       );
     }
+
+    // Keep the authenticated Website owner for safe catch updates.
+    websiteUserId = identity.websiteUserId;
 
     // 3. Rate limits: IP and Website account.
     if (
@@ -501,11 +505,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // IMPORTANT:
     // Only inspect this Bot's own WhatsApp session.
-    // Worker.socket_active is global and may belong to another user.
-    // The Worker independently enforces per-session duplicate protection
-    // and its global pairing capacity limit.
+    // Do not use Worker.socket_active because it is global.
     if (
       workerStatus?.whatsapp?.session_status === "connected"
     ) {
@@ -651,7 +652,7 @@ export async function POST(request: NextRequest) {
         })
         .eq("pairing_id", pairingId)
         .eq("bot_id", botId)
-        .eq("owner_user_id", undefined)
+        .eq("owner_user_id", websiteUserId)
         .eq("status", "queued");
     }
 
