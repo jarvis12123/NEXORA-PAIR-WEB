@@ -513,7 +513,7 @@ export async function POST(request: NextRequest) {
         uid = existingBot.uid;
 
         // FIX: repair a missing session for this owned Bot.
-        const session = await ensureBotSession(botId);
+        const session = await ensureBotSession(existingBot.id);
 
         if (session.status === "connected") {
           return response(
