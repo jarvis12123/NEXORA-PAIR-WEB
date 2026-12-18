@@ -6,6 +6,8 @@ import { QRCodeSVG } from "qrcode.react";
 import {
   Copy,
   KeyRound,
+  LogIn,
+  LogOut,
   QrCode,
   RefreshCw,
   ShieldCheck,
@@ -31,6 +33,19 @@ type PairStatus = {
   expires_at?: string | null;
 };
 
+type AuthStatus = {
+  authenticated: boolean;
+  github?: {
+    id: number;
+    login: string;
+  };
+  bot?: {
+    uid: string;
+    status: string;
+  } | null;
+  error?: string;
+};
+
 function pretty(value: string) {
   return value
     .replaceAll("_", " ")
@@ -41,6 +56,7 @@ export default function PairConsole() {
   const [method, setMethod] = useState<"qr" | "code">("qr");
   const [phone, setPhone] = useState("");
   const [data, setData] = useState<PairStatus | null>(null);
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -51,6 +67,35 @@ export default function PairConsole() {
   const active = ["starting", "qr", "code"].includes(
     data?.status ?? ""
   );
+
+  const authenticated = auth?.authenticated === true;
+
+  const loadAuth = useCallback(async () => {
+    try {
+      const response = await fetch("/api/auth/me", {
+        cache: "no-store",
+        credentials: "same-origin",
+      });
+
+      const result = (await response.json()) as AuthStatus;
+
+      if (!response.ok) {
+        throw new Error(
+          result.error || "Could not check GitHub login."
+        );
+      }
+
+      setAuth(result);
+    } catch (cause) {
+      setAuth({
+        authenticated: false,
+        error:
+          cause instanceof Error
+            ? cause.message
+            : "Authentication check failed.",
+      });
+    }
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -80,6 +125,7 @@ export default function PairConsole() {
   }, []);
 
   useEffect(() => {
+    void loadAuth();
     void load();
 
     const timer = window.setInterval(() => {
@@ -87,9 +133,51 @@ export default function PairConsole() {
     }, 2500);
 
     return () => window.clearInterval(timer);
-  }, [load]);
+  }, [load, loadAuth]);
+
+  function login() {
+    window.location.assign("/api/auth/github");
+  }
+
+  async function logout() {
+    setBusy(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const response = await fetch("/api/auth/logout", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          result.error || "GitHub logout failed."
+        );
+      }
+
+      setAuth({ authenticated: false });
+      setData(null);
+      setNotice("GitHub account disconnected from this browser.");
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : "Logout failed."
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function start() {
+    if (!authenticated) {
+      setError("Please sign in with GitHub before pairing.");
+      return;
+    }
+
     setBusy(true);
     setError("");
     setNotice("");
@@ -123,6 +211,7 @@ export default function PairConsole() {
       );
 
       await load();
+      await loadAuth();
     } catch (cause) {
       setError(
         cause instanceof Error
@@ -191,11 +280,85 @@ export default function PairConsole() {
           </div>
         </div>
 
-        <div className="secure-label">
-          <ShieldCheck size={15} />
-          PRIVATE SESSION
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+            justifyContent: "flex-end",
+          }}
+        >
+          <div className="secure-label">
+            <ShieldCheck size={15} />
+            PRIVATE SESSION
+          </div>
+
+          {authenticated ? (
+            <button
+              type="button"
+              onClick={() => void logout()}
+              disabled={busy}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 7,
+                padding: "9px 12px",
+                borderRadius: 10,
+                border: "1px solid rgba(0,240,255,.3)",
+                background: "rgba(0,240,255,.08)",
+                color: "inherit",
+                cursor: "pointer",
+              }}
+            >
+              <LogOut size={15} />
+              Logout
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={login}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 7,
+                padding: "9px 12px",
+                borderRadius: 10,
+                border: "1px solid rgba(0,240,255,.3)",
+                background: "rgba(0,240,255,.08)",
+                color: "inherit",
+                cursor: "pointer",
+              }}
+            >
+              <LogIn size={15} />
+              GitHub Login
+            </button>
+          )}
         </div>
       </header>
+
+      {authenticated && auth?.github && (
+        <div
+          style={{
+            margin: "12px 0",
+            padding: "10px 14px",
+            borderRadius: 12,
+            border: "1px solid rgba(0,240,255,.2)",
+            background: "rgba(0,240,255,.05)",
+            fontSize: 13,
+          }}
+        >
+          <ShieldCheck
+            size={15}
+            style={{
+              display: "inline",
+              verticalAlign: "middle",
+              marginRight: 7,
+            }}
+          />
+          Signed in as <strong>@{auth.github.login}</strong>
+        </div>
+      )}
 
       <section className="pair-intro">
         <span className="eyebrow">
@@ -211,299 +374,343 @@ export default function PairConsole() {
         </p>
       </section>
 
-      <section className="pair-card">
-        <div className="card-heading">
-          <div>
-            <span className="eyebrow">PAIRING METHOD</span>
-            <h2>Choose how to connect</h2>
-          </div>
+      {!authenticated ? (
+        <section className="pair-card">
+          <div className="qr-empty">
+            <ShieldCheck size={48} />
 
-          <span
-            className={`state-pill ${connected ? "online" : ""}`}
-          >
-            <i />
-            {checking
-              ? "Checking"
-              : pretty(data?.status ?? "not paired")}
-          </span>
-        </div>
-
-        <div className="method-tabs">
-          <button
-            type="button"
-            className={
-              method === "qr"
-                ? "method-tab selected"
-                : "method-tab"
-            }
-            onClick={() => {
-              setMethod("qr");
-              setError("");
-            }}
-            disabled={busy || connected || active}
-          >
-            <QrCode size={17} />
-            QR Code
-          </button>
-
-          <button
-            type="button"
-            className={
-              method === "code"
-                ? "method-tab selected"
-                : "method-tab"
-            }
-            onClick={() => {
-              setMethod("code");
-              setError("");
-            }}
-            disabled={busy || connected || active}
-          >
-            <KeyRound size={17} />
-            Pair Code
-          </button>
-        </div>
-
-        {method === "qr" ? (
-          <div className="qr-stage">
-            {data?.status === "qr" && data.qr_data ? (
-              <div className="qr-white">
-                <QRCodeSVG
-                  value={data.qr_data}
-                  size={230}
-                  level="H"
-                  includeMargin
-                />
-              </div>
-            ) : (
-              <div className="qr-empty">
-                <QrCode size={48} />
-
-                <strong>
-                  {connected
-                    ? "WhatsApp linked"
-                    : "Your QR code appears here"}
-                </strong>
-
-                <span>
-                  {connected
-                    ? "Your WhatsApp account is connected."
-                    : "Choose Start Pairing to generate a QR code."}
-                </span>
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="code-stage">
-            <label htmlFor="phone-number">
-              WHATSAPP NUMBER
-            </label>
-
-            <div className="phone-field">
-              <span>+</span>
-
-              <input
-                id="phone-number"
-                value={phone}
-                onChange={(event) =>
-                  setPhone(event.target.value)
-                }
-                placeholder="94 7X XXX XXXX"
-                inputMode="numeric"
-                autoComplete="tel"
-                disabled={busy || connected || active}
-              />
-            </div>
-
-            <div className="pair-code">
-              {data?.status === "code" &&
-              data.pairing_code
-                ? data.pairing_code
-                : "— — — —   — — — —"}
-            </div>
-
-            <p>
-              Enter the international phone number with
-              country code.
-            </p>
-          </div>
-        )}
-
-        <div className="instructions">
-          <Smartphone size={20} />
-
-          <div>
-            <strong>Open WhatsApp on your phone</strong>
+            <strong>GitHub sign-in required</strong>
 
             <span>
-              Settings → Linked devices → Link a device
-              {method === "code"
-                ? " → Link with phone number instead."
-                : " → Scan the QR code."}
+              Sign in with your GitHub account to create
+              or access your own J.A.R.V.I.S. pairing.
             </span>
-          </div>
-        </div>
-
-        {!connected && !active && (
-          <button
-            type="button"
-            className="primary-button"
-            onClick={() => void start()}
-            disabled={
-              busy ||
-              (method === "code" &&
-                !/^[1-9]\d{9,14}$/.test(
-                  phone.replace(/\D/g, "")
-                ))
-            }
-          >
-            {busy ? (
-              <RefreshCw className="spin" size={17} />
-            ) : method === "qr" ? (
-              <QrCode size={17} />
-            ) : (
-              <KeyRound size={17} />
-            )}
-
-            {busy ? "Please wait..." : "Start pairing"}
-          </button>
-        )}
-
-        {active && (
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => void cancelPairing()}
-            disabled={busy}
-          >
-            {busy
-              ? "Please wait..."
-              : "Cancel current pairing"}
-          </button>
-        )}
-
-        {connected && (
-          <div className="success-panel">
-            <ShieldCheck size={20} />
-
-            <div>
-              <strong>
-                WhatsApp successfully linked
-              </strong>
-
-              <span>
-                Your pairing credentials have been saved.
-              </span>
-            </div>
-          </div>
-        )}
-
-        {error && (
-          <div className="message error" role="alert">
-            {error}
-          </div>
-        )}
-
-        {notice && (
-          <div className="message" role="status">
-            {notice}
-          </div>
-        )}
-      </section>
-
-      {data?.uid && (
-        <section className="details-card">
-          <div className="details-heading">
-            <div>
-              <span className="eyebrow">
-                YOUR BOT IDENTITY
-              </span>
-
-              <h2>Connection details</h2>
-            </div>
-
-            <Wifi size={20} />
-          </div>
-
-          <div className="detail-row">
-            <span>UID</span>
-
-            <strong>{data.uid}</strong>
 
             <button
               type="button"
-              onClick={() =>
-                void copy(data.uid!, "UID")
-              }
-              aria-label="Copy UID"
+              className="primary-button"
+              onClick={login}
             >
-              <Copy size={16} />
+              <LogIn size={17} />
+              Continue with GitHub
             </button>
           </div>
 
-          {connected && data.account_jid && (
-            <div className="detail-row">
-              <span>WHATSAPP ACCOUNT</span>
-
-              <strong>{data.account_jid}</strong>
-
-              <button
-                type="button"
-                onClick={() =>
-                  void copy(
-                    data.account_jid!,
-                    "WhatsApp account"
-                  )
-                }
-                aria-label="Copy WhatsApp account"
-              >
-                <Copy size={16} />
-              </button>
+          {auth?.error && (
+            <div className="message error" role="alert">
+              {auth.error}
             </div>
           )}
 
-          <div className="detail-row">
-            <span>SESSION STATUS</span>
-
-            <strong>
-              {pretty(
-                data.session_status ?? data.status
-              )}
-            </strong>
-          </div>
-
-          {connected && data.connected_at && (
-            <div className="detail-row">
-              <span>CONNECTED AT</span>
-
-              <strong>
-                {new Date(
-                  data.connected_at
-                ).toLocaleString()}
-              </strong>
+          {error && (
+            <div className="message error" role="alert">
+              {error}
             </div>
           )}
 
-          {data.last_saved_at && (
-            <div className="detail-row">
-              <span>LAST SESSION SAVE</span>
-
-              <strong>
-                {new Date(
-                  data.last_saved_at
-                ).toLocaleString()}
-              </strong>
+          {notice && (
+            <div className="message" role="status">
+              {notice}
             </div>
           )}
         </section>
+      ) : (
+        <>
+          <section className="pair-card">
+            <div className="card-heading">
+              <div>
+                <span className="eyebrow">PAIRING METHOD</span>
+                <h2>Choose how to connect</h2>
+              </div>
+
+              <span
+                className={`state-pill ${connected ? "online" : ""}`}
+              >
+                <i />
+                {checking
+                  ? "Checking"
+                  : pretty(data?.status ?? "not paired")}
+              </span>
+            </div>
+
+            <div className="method-tabs">
+              <button
+                type="button"
+                className={
+                  method === "qr"
+                    ? "method-tab selected"
+                    : "method-tab"
+                }
+                onClick={() => {
+                  setMethod("qr");
+                  setError("");
+                }}
+                disabled={busy || connected || active}
+              >
+                <QrCode size={17} />
+                QR Code
+              </button>
+
+              <button
+                type="button"
+                className={
+                  method === "code"
+                    ? "method-tab selected"
+                    : "method-tab"
+                }
+                onClick={() => {
+                  setMethod("code");
+                  setError("");
+                }}
+                disabled={busy || connected || active}
+              >
+                <KeyRound size={17} />
+                Pair Code
+              </button>
+            </div>
+
+            {method === "qr" ? (
+              <div className="qr-stage">
+                {data?.status === "qr" && data.qr_data ? (
+                  <div className="qr-white">
+                    <QRCodeSVG
+                      value={data.qr_data}
+                      size={230}
+                      level="H"
+                      includeMargin
+                    />
+                  </div>
+                ) : (
+                  <div className="qr-empty">
+                    <QrCode size={48} />
+
+                    <strong>
+                      {connected
+                        ? "WhatsApp linked"
+                        : "Your QR code appears here"}
+                    </strong>
+
+                    <span>
+                      {connected
+                        ? "Your WhatsApp account is connected."
+                        : "Choose Start Pairing to generate a QR code."}
+                    </span>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="code-stage">
+                <label htmlFor="phone-number">
+                  WHATSAPP NUMBER
+                </label>
+
+                <div className="phone-field">
+                  <span>+</span>
+
+                  <input
+                    id="phone-number"
+                    value={phone}
+                    onChange={(event) =>
+                      setPhone(event.target.value)
+                    }
+                    placeholder="94 7X XXX XXXX"
+                    inputMode="numeric"
+                    autoComplete="tel"
+                    disabled={busy || connected || active}
+                  />
+                </div>
+
+                <div className="pair-code">
+                  {data?.status === "code" &&
+                  data.pairing_code
+                    ? data.pairing_code
+                    : "— — — —   — — — —"}
+                </div>
+
+                <p>
+                  Enter the international phone number with
+                  country code.
+                </p>
+              </div>
+            )}
+
+            <div className="instructions">
+              <Smartphone size={20} />
+
+              <div>
+                <strong>Open WhatsApp on your phone</strong>
+
+                <span>
+                  Settings → Linked devices → Link a device
+                  {method === "code"
+                    ? " → Link with phone number instead."
+                    : " → Scan the QR code."}
+                </span>
+              </div>
+            </div>
+
+            {!connected && !active && (
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void start()}
+                disabled={
+                  busy ||
+                  (method === "code" &&
+                    !/^[1-9]\d{9,14}$/.test(
+                      phone.replace(/\D/g, "")
+                    ))
+                }
+              >
+                {busy ? (
+                  <RefreshCw className="spin" size={17} />
+                ) : method === "qr" ? (
+                  <QrCode size={17} />
+                ) : (
+                  <KeyRound size={17} />
+                )}
+
+                {busy ? "Please wait..." : "Start pairing"}
+              </button>
+            )}
+
+            {active && (
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void cancelPairing()}
+                disabled={busy}
+              >
+                {busy
+                  ? "Please wait..."
+                  : "Cancel current pairing"}
+              </button>
+            )}
+
+            {connected && (
+              <div className="success-panel">
+                <ShieldCheck size={20} />
+
+                <div>
+                  <strong>
+                    WhatsApp successfully linked
+                  </strong>
+
+                  <span>
+                    Your pairing credentials have been saved.
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {error && (
+              <div className="message error" role="alert">
+                {error}
+              </div>
+            )}
+
+            {notice && (
+              <div className="message" role="status">
+                {notice}
+              </div>
+            )}
+          </section>
+
+          {data?.uid && (
+            <section className="details-card">
+              <div className="details-heading">
+                <div>
+                  <span className="eyebrow">
+                    YOUR BOT IDENTITY
+                  </span>
+
+                  <h2>Connection details</h2>
+                </div>
+
+                <Wifi size={20} />
+              </div>
+
+              <div className="detail-row">
+                <span>UID</span>
+
+                <strong>{data.uid}</strong>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copy(data.uid!, "UID")
+                  }
+                  aria-label="Copy UID"
+                >
+                  <Copy size={16} />
+                </button>
+              </div>
+
+              {connected && data.account_jid && (
+                <div className="detail-row">
+                  <span>WHATSAPP ACCOUNT</span>
+
+                  <strong>{data.account_jid}</strong>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copy(
+                        data.account_jid!,
+                        "WhatsApp account"
+                      )
+                    }
+                    aria-label="Copy WhatsApp account"
+                  >
+                    <Copy size={16} />
+                  </button>
+                </div>
+              )}
+
+              <div className="detail-row">
+                <span>SESSION STATUS</span>
+
+                <strong>
+                  {pretty(
+                    data.session_status ?? data.status
+                  )}
+                </strong>
+              </div>
+
+              {connected && data.connected_at && (
+                <div className="detail-row">
+                  <span>CONNECTED AT</span>
+
+                  <strong>
+                    {new Date(
+                      data.connected_at
+                    ).toLocaleString()}
+                  </strong>
+                </div>
+              )}
+
+              {data.last_saved_at && (
+                <div className="detail-row">
+                  <span>LAST SESSION SAVE</span>
+
+                  <strong>
+                    {new Date(
+                      data.last_saved_at
+                    ).toLocaleString()}
+                  </strong>
+                </div>
+              )}
+            </section>
+          )}
+        </>
       )}
 
       <div className="privacy-note">
         <ShieldCheck size={17} />
 
         <span>
-          Capability-based access · Encrypted session
-          storage · No password login
+          GitHub identity verification · Capability-based access
+          · Encrypted session storage
         </span>
       </div>
 
