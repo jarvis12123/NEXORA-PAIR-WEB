@@ -1,12 +1,8 @@
-
-import {
-  NextRequest,
-  NextResponse,
-} from "next/server";
+import { NextRequest, NextResponse } from "next/server";
 
 import { supabase } from "@/lib/supabase";
 import { env } from "@/lib/env";
-import { getCapabilityFromRequest } from "@/lib/capability";
+import { getOwnedBotContext } from "@/lib/pair-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -14,7 +10,6 @@ export const revalidate = 0;
 
 type WorkerStatusResponse = {
   success?: boolean;
-
   worker?: {
     status?: string;
     active_mode?: string;
@@ -24,7 +19,6 @@ type WorkerStatusResponse = {
     max_active_sessions?: number;
     heartbeat_at?: string | null;
   };
-
   whatsapp?: {
     session_status?: string;
     account_jid?: string | null;
@@ -47,67 +41,42 @@ type PairingStatus =
   | "logged_out"
   | "error";
 
-type SessionRow = {
-  session_id: string;
-  status: string | null;
-  account_jid: string | null;
-  connected_at: string | null;
-  last_saved_at: string | null;
-  updated_at: string | null;
-};
-
-type PairingRow = {
-  pairing_id: string;
-  status: string;
-  requested_method: string | null;
-  qr_data: string | null;
-  pairing_code: string | null;
-  account_jid: string | null;
-  error_message: string | null;
-  expires_at: string | null;
-  updated_at: string | null;
-};
-
-const RESPONSE_HEADERS = {
-  "Cache-Control":
-    "no-store, no-cache, must-revalidate, max-age=0",
+const HEADERS = {
+  "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
   Pragma: "no-cache",
   Expires: "0",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };
 
-function jsonResponse(
+function json(
   body: Record<string, unknown>,
   status = 200
-): NextResponse {
+) {
   return NextResponse.json(body, {
     status,
-    headers: RESPONSE_HEADERS,
+    headers: HEADERS,
   });
 }
 
-function isValidDate(
-  value: string | null | undefined
-): boolean {
+function safeString(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0
+    ? value
+    : null;
+}
+
+function isExpired(value: string | null | undefined) {
   if (!value) return false;
 
-  return Number.isFinite(new Date(value).getTime());
+  const timestamp = new Date(value).getTime();
+
+  return (
+    Number.isFinite(timestamp) &&
+    timestamp <= Date.now()
+  );
 }
 
-function isExpired(
-  expiresAt: string | null | undefined
-): boolean {
-  if (!expiresAt || !isValidDate(expiresAt)) {
-    return false;
-  }
-
-  return new Date(expiresAt).getTime() <= Date.now();
-}
-
-function isActivePairingStatus(
-  status: string | null | undefined
-): boolean {
+function isActive(status: string | null | undefined) {
   return (
     status === "queued" ||
     status === "starting" ||
@@ -116,26 +85,12 @@ function isActivePairingStatus(
   );
 }
 
-function safeString(
-  value: unknown
-): string | null {
-  return typeof value === "string" && value.length > 0
-    ? value
-    : null;
-}
-
-async function fetchWorkerHealth(
-  workerBase: string
-): Promise<boolean> {
+async function fetchWorkerHealth(base: string) {
   try {
-    const response = await fetch(
-      `${workerBase}/health`,
-      {
-        method: "GET",
-        cache: "no-store",
-        signal: AbortSignal.timeout(5000),
-      }
-    );
+    const response = await fetch(`${base}/health`, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(5000),
+    });
 
     if (!response.ok) return false;
 
@@ -148,7 +103,7 @@ async function fetchWorkerHealth(
 }
 
 async function fetchWorkerStatus(
-  workerBase: string,
+  base: string,
   botId: string,
   sessionId: string
 ): Promise<{
@@ -156,16 +111,14 @@ async function fetchWorkerStatus(
   data: WorkerStatusResponse | null;
   pingMs: number | null;
 }> {
-  const startedAt = Date.now();
+  const started = Date.now();
 
   try {
     const url =
-      `${workerBase}/status` +
-      `?botId=${encodeURIComponent(botId)}` +
+      `${base}/status?botId=${encodeURIComponent(botId)}` +
       `&sessionId=${encodeURIComponent(sessionId)}`;
 
     const response = await fetch(url, {
-      method: "GET",
       headers: {
         Authorization: `Bearer ${env("WORKER_API_TOKEN")}`,
       },
@@ -173,199 +126,128 @@ async function fetchWorkerStatus(
       signal: AbortSignal.timeout(7000),
     });
 
-    const pingMs = Date.now() - startedAt;
+    const pingMs = Date.now() - started;
 
     if (!response.ok) {
-      return {
-        healthy: false,
-        data: null,
-        pingMs,
-      };
+      return { healthy: false, data: null, pingMs };
     }
 
     const data =
       (await response.json()) as WorkerStatusResponse;
 
     if (data?.success !== true) {
-      return {
-        healthy: false,
-        data: null,
-        pingMs,
-      };
+      return { healthy: false, data: null, pingMs };
     }
 
-    return {
-      healthy: true,
-      data,
-      pingMs,
-    };
+    return { healthy: true, data, pingMs };
   } catch {
     return {
       healthy: false,
       data: null,
-      pingMs: Date.now() - startedAt,
+      pingMs: Date.now() - started,
     };
   }
 }
 
-export async function GET(
-  request: NextRequest
-): Promise<NextResponse> {
+export async function GET(request: NextRequest) {
   try {
-    // 1. Verify capability ownership
+    // 1. Verify GitHub identity AND Bot capability.
+    const context = await getOwnedBotContext(request);
 
-    const capability =
-      await getCapabilityFromRequest(request);
-
-    if (!capability) {
-      return jsonResponse(
+    if (!context) {
+      return json(
         {
           ok: false,
           status: "unauthorized",
-          error: "Pairing access is required.",
+          error: "GitHub login and your Bot access are required.",
         },
         401
       );
     }
 
-    const botId = capability.botId;
+    const botId = context.botId;
 
-    // 2. Retrieve Bot instance
-
-    const {
-      data: bot,
-      error: botError,
-    } = await supabase
+    // 2. Retrieve only the owned Bot.
+    const { data: bot, error: botError } = await supabase
       .from("jarvis_bot_instances")
       .select("id,uid,status")
       .eq("id", botId)
+      .eq("github_identity_id", context.identity.ownerUserId)
       .maybeSingle();
 
     if (botError) {
-      console.error(
-        "Bot status lookup failed:",
-        botError.message
-      );
+      console.error("Bot lookup failed:", botError.message);
 
-      return jsonResponse(
-        {
-          ok: false,
-          error: "Could not verify the Bot.",
-        },
+      return json(
+        { ok: false, error: "Could not verify your Bot." },
         503
       );
     }
 
     if (!bot) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: "Bot was not found.",
-        },
+      return json(
+        { ok: false, error: "Bot was not found." },
         404
       );
     }
 
-    // 3. Retrieve session
-
-    const {
-      data: sessionData,
-      error: sessionError,
-    } = await supabase
-      .from("jarvis_bot_session_state")
-      .select(
-        "session_id,status,account_jid,connected_at,last_saved_at,updated_at"
-      )
-      .eq("bot_id", botId)
-      .maybeSingle();
+    // 3. Retrieve session.
+    const { data: session, error: sessionError } =
+      await supabase
+        .from("jarvis_bot_session_state")
+        .select(
+          "session_id,status,account_jid,connected_at,last_saved_at,updated_at"
+        )
+        .eq("bot_id", botId)
+        .maybeSingle();
 
     if (sessionError) {
-      console.error(
-        "Session status lookup failed:",
-        sessionError.message
-      );
+      console.error("Session lookup failed:", sessionError.message);
 
-      return jsonResponse(
-        {
-          ok: false,
-          error: "Could not retrieve the Bot session.",
-        },
+      return json(
+        { ok: false, error: "Could not retrieve your session." },
         503
       );
     }
 
-    if (!sessionData) {
-      return jsonResponse(
-        {
-          ok: false,
-          error: "Bot session was not found.",
-        },
+    if (!session) {
+      return json(
+        { ok: false, error: "Bot session was not found." },
         404
       );
     }
 
-    // Local runtime shape for selected session columns.
-    // This does not change or bypass database access.
-
-    const session =
-      sessionData as unknown as SessionRow;
-
-    // 4. Retrieve latest pairing request
-
-    const {
-      data: pairingData,
-      error: pairingError,
-    } = await supabase
-      .from("jarvis_bot_pairing_requests")
-      .select(
-        "pairing_id,status,requested_method,qr_data,pairing_code,account_jid,error_message,expires_at,updated_at"
-      )
-      .eq("bot_id", botId)
-      .order("created_at", {
-        ascending: false,
-      })
-      .limit(1)
-      .maybeSingle();
+    // 4. Retrieve latest pairing request.
+    const { data: pairing, error: pairingError } =
+      await supabase
+        .from("jarvis_bot_pairing_requests")
+        .select(
+          "pairing_id,status,requested_method,qr_data,pairing_code,account_jid,error_message,expires_at,updated_at"
+        )
+        .eq("bot_id", botId)
+        .eq("github_identity_id", context.identity.ownerUserId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
 
     if (pairingError) {
       console.error(
-        "Pairing request lookup failed:",
+        "Pairing lookup failed:",
         pairingError.message
       );
 
-      return jsonResponse(
-        {
-          ok: false,
-          error: "Could not retrieve the pairing request.",
-        },
+      return json(
+        { ok: false, error: "Could not retrieve pairing status." },
         503
       );
     }
 
-    const pairing = pairingData
-      ? (pairingData as unknown as PairingRow)
-      : null;
+    // 5. Check Railway Worker.
+    const workerBase = env("WORKER_API_URL").replace(/\/+$/, "");
 
-    // 5. Check Railway Worker
-
-    const workerBase =
-      env("WORKER_API_URL").replace(/\/+$/, "");
-
-    const healthStart = Date.now();
-
-    const workerHealth =
-      await fetchWorkerHealth(workerBase);
-
-    const healthPingMs =
-      Date.now() - healthStart;
-
-    let workerHealthy = workerHealth;
-
-    let workerStatus:
-      WorkerStatusResponse | null = null;
-
-    let workerPingMs: number | null =
-      healthPingMs;
+    let workerHealthy = await fetchWorkerHealth(workerBase);
+    let workerStatus: WorkerStatusResponse | null = null;
+    let workerPingMs: number | null = null;
 
     if (workerHealthy) {
       const live = await fetchWorkerStatus(
@@ -379,39 +261,32 @@ export async function GET(
       workerPingMs = live.pingMs;
     }
 
-    // 6. Determine session status
+    // 6. Determine effective session status.
+    const databaseStatus = safeString(session.status) ?? "idle";
 
-    const databaseSessionStatus =
-      safeString(session.status) ?? "idle";
-
-    const liveSessionStatus = safeString(
+    const liveStatus = safeString(
       workerStatus?.whatsapp?.session_status
     );
 
-    const effectiveSessionStatus =
-      databaseSessionStatus === "connected"
+    const effectiveStatus =
+      databaseStatus === "connected"
         ? "connected"
-        : liveSessionStatus ?? databaseSessionStatus;
+        : liveStatus ?? databaseStatus;
 
-    const isConnected =
-      effectiveSessionStatus === "connected";
+    const connected = effectiveStatus === "connected";
+    const expired = isExpired(pairing?.expires_at);
 
-    // 7. Determine pairing status
-
-    const pairingExpired = isExpired(
-      pairing?.expires_at
-    );
-
+    // 7. Determine pairing status.
     let status: PairingStatus = "idle";
 
-    if (isConnected) {
+    if (connected) {
       status = "connected";
     } else if (
       workerHealthy &&
       pairing &&
-      isActivePairingStatus(pairing.status)
+      isActive(pairing.status)
     ) {
-      if (pairingExpired) {
+      if (expired) {
         status = "expired";
       } else if (pairing.status === "queued") {
         status = "starting";
@@ -421,111 +296,85 @@ export async function GET(
     } else if (
       !workerHealthy &&
       (
-        databaseSessionStatus === "connecting" ||
-        isActivePairingStatus(pairing?.status)
+        databaseStatus === "connecting" ||
+        isActive(pairing?.status)
       )
     ) {
       status = "worker_offline";
     } else if (
       pairing &&
-      (
-        pairing.status === "expired" ||
-        pairingExpired
-      )
+      (pairing.status === "expired" || expired)
     ) {
       status = "expired";
     } else if (pairing?.status === "failed") {
       status = "failed";
-    } else if (
-      effectiveSessionStatus === "logged_out"
-    ) {
+    } else if (effectiveStatus === "logged_out") {
       status = "logged_out";
-    } else if (
-      effectiveSessionStatus === "error"
-    ) {
+    } else if (effectiveStatus === "error") {
       status = "error";
     } else if (
-      effectiveSessionStatus === "disconnected" ||
+      effectiveStatus === "disconnected" ||
       pairing?.status === "disconnected"
     ) {
       status = "disconnected";
     } else if (!workerHealthy) {
       status = "worker_offline";
-    } else {
-      status = "idle";
     }
 
-    // 8. Expose QR / Pair Code only while active
-
-    const pairingCanDisplay =
+    // 8. Expose pairing data only while active.
+    const canDisplay =
       workerHealthy &&
-      !isConnected &&
-      !pairingExpired &&
-      (
-        status === "qr" ||
-        status === "code"
-      );
+      !connected &&
+      !expired &&
+      (status === "qr" || status === "code");
 
     const qrData =
-      pairingCanDisplay && status === "qr"
+      canDisplay && status === "qr"
         ? safeString(pairing?.qr_data)
         : null;
 
     const pairingCode =
-      pairingCanDisplay && status === "code"
+      canDisplay && status === "code"
         ? safeString(pairing?.pairing_code)
         : null;
 
-    // 9. Reveal account information only after connection
-
-    const accountJid = isConnected
+    // 9. Account details only after connection.
+    const accountJid = connected
       ? (
-          safeString(
-            workerStatus?.whatsapp?.account_jid
-          ) ??
+          safeString(workerStatus?.whatsapp?.account_jid) ??
           safeString(session.account_jid) ??
           safeString(pairing?.account_jid)
         )
       : null;
 
-    const connectedAt = isConnected
+    const connectedAt = connected
       ? (
-          safeString(
-            workerStatus?.whatsapp?.connected_at
-          ) ??
+          safeString(workerStatus?.whatsapp?.connected_at) ??
           safeString(session.connected_at)
         )
       : null;
 
     const lastSavedAt =
-      safeString(
-        workerStatus?.whatsapp?.last_saved_at
-      ) ??
+      safeString(workerStatus?.whatsapp?.last_saved_at) ??
       safeString(session.last_saved_at);
 
-    // 10. Return safe response
-
-    return jsonResponse({
+    // 10. Safe response.
+    return json({
       ok: true,
-
       uid: bot.uid,
       bot_status: bot.status,
 
       session_id: session.session_id,
-      session_status: effectiveSessionStatus,
+      session_status: effectiveStatus,
 
       status,
-
       pairing_id: pairing?.pairing_id ?? null,
-
-      requested_method:
-        pairing?.requested_method ?? null,
+      requested_method: pairing?.requested_method ?? null,
 
       qr_data: qrData,
       pairing_code: pairingCode,
 
       account_jid: accountJid,
-
       connected_at: connectedAt,
       last_saved_at: lastSavedAt,
 
@@ -537,7 +386,6 @@ export async function GET(
       expires_at: pairing?.expires_at ?? null,
 
       worker_healthy: workerHealthy,
-
       worker_ping_ms: workerPingMs,
 
       worker_mode:
@@ -556,18 +404,15 @@ export async function GET(
         workerStatus?.worker?.heartbeat_at ?? null,
 
       updated_at: session.updated_at ?? null,
-
       server_time: new Date().toISOString(),
     });
   } catch (error) {
     console.error(
       "Pairing status error:",
-      error instanceof Error
-        ? error.message
-        : "Unknown error"
+      error instanceof Error ? error.message : "Unknown error"
     );
 
-    return jsonResponse(
+    return json(
       {
         ok: false,
         status: "error",
