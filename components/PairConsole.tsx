@@ -1,6 +1,12 @@
+
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { QRCodeSVG } from "qrcode.react";
 import {
   Copy,
@@ -61,6 +67,10 @@ export default function PairConsole() {
   const [notice, setNotice] = useState("");
   const [checking, setChecking] = useState(true);
 
+  // Prevent repeated calls during the same page session.
+  // Supabase also protects against duplicate dispatches.
+  const firstRunAttempted = useRef(false);
+
   const connected =
     data?.status === "connected" ||
     data?.session_status === "connected";
@@ -70,6 +80,66 @@ export default function PairConsole() {
   );
 
   const authenticated = auth?.authenticated === true;
+
+  const requestFirstRun = useCallback(async () => {
+    if (firstRunAttempted.current) return;
+
+    firstRunAttempted.current = true;
+
+    try {
+      const response = await fetch(
+        "/api/github/first-run/dispatch",
+        {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
+        }
+      );
+
+      const result = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        setNotice(
+          result.error ||
+          "Automatic first-run could not be confirmed. Check GitHub Actions before manually running it."
+        );
+        return;
+      }
+
+      if (result.status === "dispatched") {
+        setNotice(
+          "WhatsApp connected. The first Main Bot workflow was successfully dispatched."
+        );
+        return;
+      }
+
+      if (result.status === "dispatching") {
+        setNotice(
+          "The first Main Bot workflow dispatch was accepted or is being finalized. No duplicate was sent."
+        );
+        return;
+      }
+
+      if (result.status === "failed") {
+        setNotice(
+          "Automatic first-run needs attention. Check GitHub Actions before starting a manual run."
+        );
+        return;
+      }
+
+      setNotice(
+        "The first Main Bot workflow was already claimed. No duplicate dispatch was sent."
+      );
+    } catch {
+      setNotice(
+        "First-run status could not be confirmed. Check GitHub Actions before manually running it."
+      );
+    }
+  }, []);
 
   const loadAuth = useCallback(async () => {
     try {
@@ -115,6 +185,14 @@ export default function PairConsole() {
       if (response.ok) {
         setData(result);
         setError("");
+
+        const isConnected =
+          result.status === "connected" ||
+          result.session_status === "connected";
+
+        if (isConnected) {
+          void requestFirstRun();
+        }
       } else if (result.error) {
         setError(result.error);
       }
@@ -123,7 +201,7 @@ export default function PairConsole() {
     } finally {
       setChecking(false);
     }
-  }, []);
+  }, [requestFirstRun]);
 
   useEffect(() => {
     void loadAuth();
