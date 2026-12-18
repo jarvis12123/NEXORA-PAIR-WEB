@@ -1,8 +1,8 @@
-
 import { NextRequest, NextResponse } from "next/server";
+
 import { supabase } from "@/lib/supabase";
 import { env } from "@/lib/env";
-import { getCapabilityFromRequest } from "@/lib/capability";
+import { getOwnedBotContext } from "@/lib/pair-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -13,47 +13,87 @@ function json(
 ) {
   return NextResponse.json(body, {
     status,
-    headers: { "Cache-Control": "no-store" },
+    headers: {
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
   });
 }
 
 export async function POST(request: NextRequest) {
   try {
+    // 1. Verify same-origin request.
     const origin = request.headers.get("origin");
 
-    if (!origin || new URL(origin).origin !== request.nextUrl.origin) {
-      return json({ ok: false, error: "Invalid request origin." }, 403);
+    if (
+      !origin ||
+      new URL(origin).origin !== request.nextUrl.origin
+    ) {
+      return json(
+        { ok: false, error: "Invalid request origin." },
+        403
+      );
     }
 
-    const capability = await getCapabilityFromRequest(request);
+    // 2. Verify GitHub identity and Bot ownership.
+    const context = await getOwnedBotContext(request);
 
-    if (!capability) {
-      return json({ ok: false, error: "Pairing access is required." }, 401);
+    if (!context) {
+      return json(
+        {
+          ok: false,
+          error: "GitHub login and your Bot access are required.",
+        },
+        401
+      );
     }
 
-    const botId = capability.botId;
+    const botId = context.botId;
 
-    const { data: session, error: sessionError } = await supabase
-      .from("jarvis_bot_session_state")
-      .select("bot_id,session_id,status")
-      .eq("bot_id", botId)
+    // 3. Verify Bot ownership again at database query.
+    const { data: bot, error: botError } = await supabase
+      .from("jarvis_bot_instances")
+      .select("id")
+      .eq("id", botId)
+      .eq("github_identity_id", context.identity.ownerUserId)
       .maybeSingle();
 
-    if (sessionError || !session) {
-      return json({ ok: false, error: "Bot session was not found." }, 404);
+    if (botError || !bot) {
+      return json(
+        { ok: false, error: "Bot ownership could not be verified." },
+        403
+      );
     }
 
+    // 4. Retrieve this Bot's session.
+    const { data: session, error: sessionError } =
+      await supabase
+        .from("jarvis_bot_session_state")
+        .select("bot_id,session_id,status")
+        .eq("bot_id", botId)
+        .maybeSingle();
+
+    if (sessionError || !session) {
+      return json(
+        { ok: false, error: "Bot session was not found." },
+        404
+      );
+    }
+
+    // This endpoint cancels temporary pairing only.
+    // It does not disconnect a saved WhatsApp session.
     if (session.status === "connected") {
       return json(
         {
           ok: false,
           error:
-            "This session is already saved. This endpoint only cancels temporary pairing and does not disconnect a saved WhatsApp account.",
+            "This WhatsApp session is already saved. This endpoint only cancels temporary pairing.",
         },
         409
       );
     }
 
+    // 5. Ask Railway Worker to cancel temporary pairing.
     const workerBase = env("WORKER_API_URL").replace(/\/+$/, "");
 
     const workerResponse = await fetch(
@@ -85,12 +125,13 @@ export async function POST(request: NextRequest) {
           error:
             typeof workerResult.error === "string"
               ? workerResult.error
-              : "Railway Worker could not cancel the pairing.",
+              : "Railway Worker could not cancel pairing.",
         },
         502
       );
     }
 
+    // 6. Update only the matching pairing request.
     const pairingId =
       typeof workerResult.pairingId === "string"
         ? workerResult.pairingId
@@ -106,21 +147,31 @@ export async function POST(request: NextRequest) {
           updated_at: new Date().toISOString(),
         })
         .eq("bot_id", botId)
+        .eq("github_identity_id", context.identity.ownerUserId)
         .eq("pairing_id", pairingId)
         .in("status", ["queued", "starting", "qr", "code"]);
 
       if (updateError) {
-        throw new Error("Could not update the pairing state.");
+        console.error(
+          "Pairing update failed:",
+          updateError.message
+        );
+
+        throw new Error("Could not update pairing state.");
       }
     }
 
     return json({
       ok: true,
       preserved: true,
-      message: "Temporary pairing cancelled. Saved session data was preserved.",
+      message:
+        "Temporary pairing cancelled. Saved session data was preserved.",
     });
   } catch (error) {
-    console.error("Pairing disconnect error:", error);
+    console.error(
+      "Pairing disconnect error:",
+      error instanceof Error ? error.message : "Unknown error"
+    );
 
     return json(
       {
@@ -128,7 +179,7 @@ export async function POST(request: NextRequest) {
         error:
           error instanceof Error
             ? error.message
-            : "Could not cancel the pairing.",
+            : "Could not cancel pairing.",
       },
       500
     );
