@@ -84,6 +84,7 @@ export default function PairConsole() {
   const requestFirstRun = useCallback(async () => {
     if (firstRunAttempted.current) return;
 
+    // Set before the request to prevent concurrent calls.
     firstRunAttempted.current = true;
 
     try {
@@ -105,7 +106,7 @@ export default function PairConsole() {
       if (!response.ok) {
         setNotice(
           result.error ||
-          "Automatic first-run could not be confirmed. Check GitHub Actions before manually running it."
+            "Automatic first-run could not be confirmed. Check GitHub Actions before manually running it."
         );
         return;
       }
@@ -185,14 +186,6 @@ export default function PairConsole() {
       if (response.ok) {
         setData(result);
         setError("");
-
-        const isConnected =
-          result.status === "connected" ||
-          result.session_status === "connected";
-
-        if (isConnected) {
-          void requestFirstRun();
-        }
       } else if (result.error) {
         setError(result.error);
       }
@@ -201,7 +194,7 @@ export default function PairConsole() {
     } finally {
       setChecking(false);
     }
-  }, [requestFirstRun]);
+  }, []);
 
   useEffect(() => {
     void loadAuth();
@@ -213,6 +206,14 @@ export default function PairConsole() {
 
     return () => window.clearInterval(timer);
   }, [load, loadAuth]);
+
+  // First-run dispatch only after BOTH checks succeed:
+  // GitHub authentication and WhatsApp connection.
+  useEffect(() => {
+    if (!authenticated || !connected) return;
+
+    void requestFirstRun();
+  }, [authenticated, connected, requestFirstRun]);
 
   function login() {
     window.location.assign("/api/auth/github");
