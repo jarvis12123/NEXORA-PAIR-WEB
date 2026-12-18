@@ -1,4 +1,3 @@
-
 import { NextRequest, NextResponse } from "next/server";
 
 import {
@@ -11,13 +10,19 @@ import {
   GITHUB_SESSION_MAX_AGE,
 } from "@/lib/github-oauth";
 
+import { getWebsiteUser } from "@/lib/website-auth";
+import { linkGitHubIdentity } from "@/lib/github-link";
+
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const WEBSITE_USER_COOKIE = "nexora_github_website_user";
 
 function clearOAuthCookies(response: NextResponse) {
   for (const name of [
     GITHUB_STATE_COOKIE,
     GITHUB_VERIFIER_COOKIE,
+    WEBSITE_USER_COOKIE,
   ]) {
     response.cookies.set(name, "", {
       httpOnly: true,
@@ -27,6 +32,18 @@ function clearOAuthCookies(response: NextResponse) {
       maxAge: 0,
     });
   }
+}
+
+function redirectError(
+  request: NextRequest,
+  code: string
+) {
+  const response = NextResponse.redirect(
+    new URL(`/?auth_error=${code}`, request.url)
+  );
+
+  clearOAuthCookies(response);
+  return response;
 }
 
 export async function GET(request: NextRequest) {
@@ -39,23 +56,41 @@ export async function GET(request: NextRequest) {
   const verifier =
     request.cookies.get(GITHUB_VERIFIER_COOKIE)?.value;
 
+  const expectedWebsiteUser =
+    request.cookies.get(WEBSITE_USER_COOKIE)?.value;
+
   if (
     !code ||
     !receivedState ||
     !expectedState ||
     !verifier ||
+    !expectedWebsiteUser ||
     !verifyOAuthState(expectedState, receivedState)
   ) {
-    const response = NextResponse.redirect(
-      new URL("/?auth_error=invalid_oauth_state", request.url)
-    );
-
-    clearOAuthCookies(response);
-    return response;
+    return redirectError(request, "invalid_oauth_state");
   }
 
   try {
+    // Re-verify Website Auth during the callback.
+    const websiteUser = await getWebsiteUser();
+
+    if (
+      !websiteUser ||
+      websiteUser.id !== expectedWebsiteUser
+    ) {
+      return redirectError(
+        request,
+        "website_session_changed"
+      );
+    }
+
     const oauth = await exchangeGitHubCode(code, verifier);
+
+    // This operation rejects identities owned by another Website user.
+    // It also deactivates the previous GitHub identity and revokes its sessions.
+    await linkGitHubIdentity(websiteUser.id, oauth);
+
+    // Create the new encrypted GitHub browser session.
     const sessionToken = await createWebSession(oauth);
 
     const response = NextResponse.redirect(
@@ -78,11 +113,16 @@ export async function GET(request: NextRequest) {
       error instanceof Error ? error.message : "Unknown error"
     );
 
-    const response = NextResponse.redirect(
-      new URL("/?auth_error=github_login_failed", request.url)
-    );
+    const message =
+      error instanceof Error ? error.message : "";
 
-    clearOAuthCookies(response);
-    return response;
+    const errorCode =
+      message.includes("already linked")
+        ? "github_account_in_use"
+        : message.includes("ownership conflicts")
+          ? "github_ownership_conflict"
+          : "github_login_failed";
+
+    return redirectError(request, errorCode);
   }
 }
