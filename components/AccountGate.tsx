@@ -1,9 +1,16 @@
 
 "use client";
 
-import { FormEvent, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
+import type { FormEvent } from "react";
+import type {
+  AuthChangeEvent,
+  Session,
+} from "@supabase/supabase-js";
+
 import { createSupabaseBrowserClient } from "@/lib/supabase-browser";
 import PairConsole from "@/components/PairConsole";
+
 import {
   LockKeyhole,
   Mail,
@@ -29,26 +36,33 @@ export default function AccountGate() {
 
     const userCheck = supabase.auth.getUser();
 
-    void userCheck.then(
-      (result: Awaited<typeof userCheck>) => {
+    void userCheck
+      .then((result: Awaited<typeof userCheck>) => {
         setAuthenticated(
           Boolean(result.data.user) && !result.error
         );
         setChecking(false);
-      }
-    ).catch(() => {
-      setAuthenticated(false);
-      setChecking(false);
-    });
+      })
+      .catch(() => {
+        setAuthenticated(false);
+        setChecking(false);
+      });
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setAuthenticated(Boolean(session?.user));
-      setChecking(false);
-    });
+    } = supabase.auth.onAuthStateChange(
+      (
+        _event: AuthChangeEvent,
+        session: Session | null
+      ) => {
+        setAuthenticated(Boolean(session?.user));
+        setChecking(false);
+      }
+    );
 
-    return () => subscription.unsubscribe();
+    return () => {
+      subscription.unsubscribe();
+    };
   }, []);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
